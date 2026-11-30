@@ -16,7 +16,8 @@ published GitHub release from exact tag `vX.Y.Z` publishes to PyPI.
   [version-1 contract](schemas/README.md).
 - [ ] Confirm any public behavior change updates its fixture, contract test,
   specification, and changelog together.
-- [ ] Confirm the package still exposes no claimed stable Python API.
+- [ ] Confirm the documented result readers remain the only supported Python
+  API.
 
 ## Clean validation
 
