@@ -138,6 +138,15 @@ def test_remote_image_digest_command_uses_tab_delimited_receipt(
     assert completed.returncode == 0
     assert completed.stdout.split(maxsplit=1)[0] == digest
 
+    candidate = subprocess.run(
+        _remote_image_digest_command(image, cache_entry=False).argv,
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
+    )
+    assert candidate.returncode == 91
+
 
 def test_remote_unpinned_image_is_measured_before_cache_identity() -> None:
     digest = "c" * 64

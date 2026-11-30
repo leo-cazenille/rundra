@@ -246,7 +246,9 @@ def probe_remote_offline_preparation(
         )
         unpinned_observations: list[str] = []
         for candidate in candidates:
-            result = transport.run(_remote_image_digest_command(candidate))
+            result = transport.run(
+                _remote_image_digest_command(candidate, cache_entry=False)
+            )
             fields = result.stdout.split(maxsplit=1)
             observed = fields[0] if fields and _is_sha256(fields[0]) else None
             if result.exit_code == 0 and observed is not None:
@@ -623,7 +625,9 @@ def resolve_remote_unpinned_prebuilt(
     for candidate in prebuilt_candidates(
         image, cache_root=None, project_root=None, search_paths=image_search_paths
     ):
-        result = transport.run(_remote_image_digest_command(candidate))
+        result = transport.run(
+            _remote_image_digest_command(candidate, cache_entry=False)
+        )
         fields = result.stdout.split(maxsplit=1)
         observed = fields[0] if fields and _is_sha256(fields[0]) else None
         if result.exit_code == 0 and observed is not None:
@@ -646,7 +650,7 @@ def resolve_remote_unpinned_prebuilt(
 
 
 def _remote_image_digest_command(
-    image: PurePath, *, cache_entry: bool = False
+    image: PurePath, *, cache_entry: bool = True
 ) -> Command:
     """Read a trusted cache receipt or measure a remote image once."""
     if not cache_entry:
