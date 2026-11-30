@@ -137,9 +137,14 @@ def test_slurm_scratch_startup_diagnostic_preserves_worker_exit(
     assert str(symlink) not in events[0].message
 
 
-@pytest.mark.parametrize("container_exit", [0, 23])
+@pytest.mark.parametrize(
+    ("container_exit", "compute_visible"), [(0, True), (23, True), (0, False)]
+)
 def test_extended_probe_runs_the_existing_image_and_reports_tested_node(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, container_exit: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    container_exit: int,
+    compute_visible: bool,
 ) -> None:
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -167,7 +172,14 @@ def test_extended_probe_runs_the_existing_image_and_reports_tested_node(
 
     class ProbeScheduler:
         def submit(self, group: SchedulerGroup) -> SimpleNamespace:
-            self.result = LocalTransport().run(group.units[0].command)
+            assert image.is_file()  # The login host can see it in both cases.
+            if not compute_visible:
+                image.rename(tmp_path / "login-only.sif")
+            try:
+                self.result = LocalTransport().run(group.units[0].command)
+            finally:
+                if not compute_visible:
+                    (tmp_path / "login-only.sif").rename(image)
             return SimpleNamespace(reference=SchedulerReference("17"))
 
         def query(self, references: tuple[SchedulerReference, ...]):
@@ -193,8 +205,13 @@ def test_extended_probe_runs_the_existing_image_and_reports_tested_node(
         ResourceRequest(native={"slurm": {"partition": "cpu-hour"}}),
         image=image,
     )
-    assert check.status == ("pass" if container_exit == 0 else "fail")
+    assert check.status == (
+        "pass" if container_exit == 0 and compute_visible else "fail"
+    )
     assert probe is not None
     assert probe.partition == "cpu-hour"
     assert probe.node == subprocess.check_output(("hostname",), text=True).strip()
-    assert probe.stage == ("complete" if container_exit == 0 else "container")
+    if compute_visible:
+        assert probe.stage == ("complete" if container_exit == 0 else "container")
+    else:
+        assert probe.stage != "complete"

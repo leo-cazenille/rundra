@@ -15,8 +15,10 @@ from rundra.ports import CommandResult
 class MeasuredTransport(LocalTransport):
     def __init__(self) -> None:
         self.received = 0
+        self.calls = 0
 
     def run(self, command: Command) -> CommandResult:
+        self.calls += 1
         result = super().run(command)
         self.received = len(result.stdout.encode("utf-8"))
         return result
@@ -92,3 +94,25 @@ def test_attempt_aggregate_replaces_only_its_lanes(tmp_path: Path) -> None:
         _full_compact_journal_text(transport, str(tmp_path), ("19_0",))
         == (old + new).decode()
     )
+
+
+def test_ten_thousand_tasks_poll_only_transfers_the_suffix(tmp_path: Path) -> None:
+    transport = MeasuredTransport()
+    lane = tmp_path / "19_0.lane-0.tsv"
+    events = [
+        f"FINISH\ttask_{i:06d}\t0\t0\t1690000000\tc1\n".encode() for i in range(10_000)
+    ]
+    lane.write_bytes(b"RUNDRA_TASK_EVENTS\t2\n" + b"".join(events[:-1]))
+    initial = read_journal_delta(transport, str(tmp_path), ("19_0",), {})
+    assert initial is not None and transport.calls == 1
+    full_bytes = transport.received
+    with lane.open("ab") as stream:
+        stream.write(events[-1])
+    current = read_journal_delta(transport, str(tmp_path), ("19_0",), initial)
+    assert current is not None and current[lane.name] == lane.read_bytes()
+    assert transport.calls == 2 and transport.received < 256
+    print(
+        f"10000 tasks: calls={transport.calls}, initial={full_bytes}B, append={transport.received}B"
+    )
+    assert read_journal_delta(transport, str(tmp_path), ("19_0",), current) == current
+    assert transport.calls == 3 and transport.received < 128
