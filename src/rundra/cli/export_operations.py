@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from rundra.adapters._local_paths import resolve_write_destination
+from rundra.cli.campaign_usage import archive_usage
 from rundra.cli.operations import _load_record
 from rundra.cli.retained_inputs import RetainedInputError, RetainedInputs
 from rundra.cli.retry_operations import LINEAGE_DIRECTORY
@@ -77,7 +78,12 @@ class _Bundle:
 
 
 def export_operation(
-    selector: str, data_dir: Path, destination: Path, *, include_results: bool
+    selector: str,
+    data_dir: Path,
+    destination: Path,
+    *,
+    include_results: bool,
+    include_usage: bool = False,
 ) -> OperationResult[ExportValue]:
     """Publish a local, read-only Run or campaign evidence archive."""
     temporary_path: Path | None = None
@@ -120,6 +126,8 @@ def export_operation(
             temporary_path = Path(stream.name)
             with tarfile.open(fileobj=stream, mode="w:gz") as archive:
                 bundle = _Bundle(archive)
+                if include_usage:
+                    archive_usage(selector, data_dir, bundle.add_json)
                 for record in records:
                     result_count += _add_run(bundle, record, data_dir, include_results)
                 bundle.add_json(

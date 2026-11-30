@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import tarfile
 from pathlib import Path
 
 import pytest
 from mcp.types import CallToolResult
 
 from rundra.adapters.local import LocalTransport
+from rundra.cli.export_operations import export_operation
 from rundra.cli.main import main
 from rundra.config.targets import builtin_targets_source
 from rundra.domain.models import Command, TaskId
@@ -95,6 +97,18 @@ def test_local_opt_in_records_usage_and_preserves_cli_mcp_parity(
     assert mcp_document["usage"]["items"] == document["usage"]["items"]
     assert record_path.read_bytes() == before
     assert (tmp_path / "out/results/result-17.json").is_file()
+    archive = tmp_path / "usage.tar.gz"
+    exported = export_operation(
+        run_id, records, archive, include_results=False, include_usage=True
+    )
+    assert exported.ok, exported.error
+    with tarfile.open(archive) as evidence:
+        stream = evidence.extractfile("usage/summary.json")
+        assert stream is not None
+        summary = json.load(stream)
+        assert summary["scopes"]["task"][0]["measured"] == 1
+        raw = evidence.extractfile(f"usage/{run_id}/task-0.json")
+        assert raw is not None and json.load(raw)["items"][0] == sample
 
 
 def test_measurement_setup_failure_never_restarts_or_masks_task_failure(

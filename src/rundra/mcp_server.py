@@ -37,6 +37,7 @@ from rundra.cli.campaign_operations import (
     campaign_validate_operation,
     campaign_wait_operation,
 )
+from rundra.cli.campaign_usage import campaign_usage_operation
 from rundra.cli.doctor import doctor_operation
 from rundra.cli.node_operations import DEFAULT_NODE_PAGE_SIZE, nodes_operation
 from rundra.cli.operations import (
@@ -785,7 +786,19 @@ def build_server(
         offset: int = 0,
         limit: int = DEFAULT_USAGE_LIMIT,
     ) -> dict[str, Any]:
-        """Read one page of Run job accounting or opted-in Task measurements."""
+        """Read Run measurements or a page of campaign target summaries."""
+        if run_id.startswith("campaign_"):
+            return document(
+                campaign_usage_operation(
+                    run_id,
+                    settings.data_dir,
+                    tasks=tasks,
+                    task=task,
+                    preparation=preparation,
+                    offset=offset,
+                    limit=limit,
+                )
+            )
         return document(
             usage_operation(
                 run_id,

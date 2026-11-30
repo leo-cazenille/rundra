@@ -32,6 +32,7 @@ from rundra.cli.campaign_operations import (
     campaign_validate_operation,
     campaign_wait_operation,
 )
+from rundra.cli.campaign_usage import campaign_usage_operation
 from rundra.cli.capability_doctor import DoctorValue, doctor_operation
 from rundra.cli.export_operations import export_operation
 from rundra.cli.node_operations import DEFAULT_NODE_PAGE_SIZE, nodes_operation
@@ -483,6 +484,11 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--destination", required=True, type=Path)
     export.add_argument("--include-results", action="store_true")
     _add_store_option(export)
+    export.add_argument(
+        "--include-usage",
+        action="store_true",
+        help="query and archive accounting observations",
+    )
     _add_json_option(export)
 
     agent_guide = subparsers.add_parser(
@@ -1059,6 +1065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.data_dir,
             arguments.destination,
             include_results=arguments.include_results,
+            include_usage=arguments.include_usage,
         )
     elif arguments.command == "doctor":
         if (
@@ -1550,6 +1557,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else None
                 ),
             )
+    elif arguments.command == "usage" and arguments.run_id.startswith("campaign_"):
+        result = campaign_usage_operation(
+            arguments.run_id,
+            arguments.data_dir,
+            tasks=arguments.tasks,
+            task=arguments.task,
+            preparation=arguments.preparation,
+            offset=arguments.offset,
+            limit=arguments.limit,
+        )
     elif arguments.command == "usage":
         result = usage_operation(
             arguments.run_id,

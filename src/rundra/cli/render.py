@@ -26,6 +26,7 @@ from rundra.cli.campaign_operations import (
     CampaignValidationValue,
     CampaignWaitValue,
 )
+from rundra.cli.campaign_usage import CampaignUsageValue
 from rundra.cli.capability_doctor import DoctorValue
 from rundra.cli.export_operations import ExportValue
 from rundra.cli.node_operations import NodesValue
@@ -325,6 +326,8 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                 for item in value.items
             ],
         }
+    elif isinstance(value, CampaignUsageValue):
+        document["usage"] = value.document()
     elif isinstance(value, UsageValue):
         document["usage"] = usage_document(value)
     elif isinstance(value, DoctorValue):
@@ -908,6 +911,8 @@ def render_human(result: OperationResult[Any]) -> str:
         if value.measure_tasks:
             rendered += "\nTask measurements: enabled (GNU Time on execution host)"
         return _with_launch(rendered, value.launch)
+    if isinstance(value, CampaignUsageValue):
+        return value.human()
     if isinstance(value, UsageValue):
         return render_usage(value)
     if isinstance(value, TargetsValue):
@@ -1468,7 +1473,7 @@ def _result_format_version(value: object) -> int:
         return value.format_version
     if isinstance(value, NodesValue):
         return NODES_SCHEMA.current
-    if isinstance(value, UsageValue):
+    if isinstance(value, (UsageValue, CampaignUsageValue)):
         return USAGE_SCHEMA.current
     if (
         isinstance(value, ValidationValue)
