@@ -17,7 +17,9 @@ from rundra.adapters._local_paths import (
     reject_destination_tree_symlinks,
     resolve_write_destination,
 )
+from rundra.adapters.node_inventory import local_node_inventory
 from rundra.domain.models import Artifact, ArtifactKind, Command, TaskId
+from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.states import ExecutionState
 from rundra.ports import (
     CapabilityCheck,
@@ -127,6 +129,9 @@ class LocalScheduler:
         self._transport = transport
         self._reference_factory = reference_factory or _new_local_reference
         self._observations: dict[SchedulerReference, SchedulerObservation] = {}
+
+    def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
+        return local_node_inventory()
 
     def submit(self, group: SchedulerGroup) -> SchedulerSubmission:
         """Execute exactly one M1 unit synchronously and return its reference."""

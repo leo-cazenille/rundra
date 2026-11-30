@@ -1,0 +1,27 @@
+{
+  "format_version": 1,
+  "ok": true,
+  "operation": "nodes",
+  "nodes": {
+    "target": "local",
+    "backend": "local",
+    "observed_at": "2026-11-30T12:00:00+00:00",
+    "offset": 0,
+    "limit": 50,
+    "total": 1,
+    "next_offset": null,
+    "items": [
+      {
+        "name": "workstation",
+        "kind": "local",
+        "host": "workstation",
+        "availability": "available",
+        "cpu_total": null,
+        "cpu_allocated": null,
+        "cpu_idle": null,
+        "logical_threads": 16,
+        "local_affinity_cpus": 4
+      }
+    ]
+  }
+}

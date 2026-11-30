@@ -10,8 +10,10 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import PurePath
 
 from rundra.adapters._remote_shell import serialize_remote_command
+from rundra.adapters.node_inventory import slurm_node_inventory
 from rundra.domain.mappings import ArrayTaskMapping
 from rundra.domain.models import Command, NativeValue, ResourceRequest
+from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.states import ExecutionState
 from rundra.execution_diagnostics import DIAGNOSTICS_DIRECTORY, WRITE_DIAGNOSTIC
 from rundra.ports import (
@@ -322,6 +324,9 @@ class SlurmScheduler:
         self._sinfo = sinfo
         self._timezone = timezone
         self._log_directory = log_directory
+
+    def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
+        return slurm_node_inventory(self._transport, self._scontrol)
 
     def inventory(self) -> tuple[SchedulerPartition, ...]:
         """Return a read-only, structured Slurm partition inventory."""

@@ -34,6 +34,7 @@ from rundra.cli.campaign_operations import (
 )
 from rundra.cli.capability_doctor import DoctorValue, doctor_operation
 from rundra.cli.export_operations import export_operation
+from rundra.cli.node_operations import DEFAULT_NODE_PAGE_SIZE, nodes_operation
 from rundra.cli.notification import write_await_notification, write_wait_notification
 from rundra.cli.operations import (
     LAST_RUN_SELECTOR,
@@ -88,6 +89,7 @@ _COMMANDS = (
     "validate",
     "plan",
     "targets",
+    "nodes",
     "run",
     "submit",
     "resume",
@@ -180,6 +182,14 @@ def build_parser() -> argparse.ArgumentParser:
     targets = subparsers.add_parser("targets", help="list configured targets")
     targets.add_argument("--targets-file", type=Path, default=_default_targets_file())
     _add_json_option(targets)
+
+    nodes = subparsers.add_parser("nodes", help="query CPU capacity by node")
+    nodes.add_argument("--target", required=True, help="configured target to contact")
+    nodes.add_argument("--targets-file", type=Path, default=_default_targets_file())
+    nodes.add_argument("--node", help="exact inventory name")
+    nodes.add_argument("--offset", type=int, default=0)
+    nodes.add_argument("--limit", type=int, default=DEFAULT_NODE_PAGE_SIZE)
+    _add_json_option(nodes)
 
     doctor = subparsers.add_parser(
         "doctor", help="audit installation, sandbox, target, and scheduler access"
@@ -1009,6 +1019,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
     elif arguments.command == "targets":
         result = targets_operation(arguments.targets_file)
+    elif arguments.command == "nodes":
+        result = nodes_operation(
+            arguments.targets_file,
+            arguments.target,
+            node=arguments.node,
+            limit=arguments.limit,
+            offset=arguments.offset,
+        )
     elif arguments.command == "retry":
         result = retry_operation(
             arguments.run_id,

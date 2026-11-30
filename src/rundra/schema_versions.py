@@ -27,6 +27,7 @@ RUN_RECORD_SCHEMA = SchemaVersions(7, frozenset({1, 2, 3, 4, 5, 6, 7}))
 STATUS_SCHEMA = SchemaVersions(6, RUN_RECORD_SCHEMA.supported)
 TASKS_SCHEMA = SchemaVersions(6, RUN_RECORD_SCHEMA.supported)
 LOGS_SCHEMA = SchemaVersions(6, RUN_RECORD_SCHEMA.supported)
+NODES_SCHEMA = SchemaVersions(1, frozenset({1}))
 INSPECT_SCHEMA = SchemaVersions(6, RUN_RECORD_SCHEMA.supported)
 RUN_LIST_SCHEMA = SchemaVersions(2, frozenset({2}))
 PLAN_SCHEMA = SchemaVersions(10, frozenset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}))
@@ -49,6 +50,7 @@ PUBLIC_SCHEMA_VERSIONS: Final = MappingProxyType(
         "experiment_config": EXPERIMENT_CONFIG_SCHEMA,
         "inspect": INSPECT_SCHEMA,
         "logs": LOGS_SCHEMA,
+        "nodes": NODES_SCHEMA,
         "plan": PLAN_SCHEMA,
         "project_config": PROJECT_CONFIG_SCHEMA,
         "reference_manifest": REFERENCE_MANIFEST_SCHEMA,

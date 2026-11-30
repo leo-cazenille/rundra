@@ -67,6 +67,17 @@ def _plan_common(config: str) -> tuple[str, ...]:
     )
 
 
+def test_docker_pbs_node_inventory() -> None:
+    _, document = _rundr("nodes", "--target", TARGET, "--targets-file", str(TARGETS))
+    result = document["nodes"]
+    assert result["backend"] == "pbs"
+    assert {node["name"] for node in result["items"]} == {"compute1", "compute2"}
+    assert all(
+        node["kind"] == "vnode" and node["cpu_total"] > 0 for node in result["items"]
+    )
+    assert all(node["logical_threads"] is None for node in result["items"])
+
+
 def test_openpbs_array_success_retrieval_and_compute_placement(tmp_path: Path) -> None:
     _, payload = _rundr(
         "run", *_common(tmp_path, "config.yaml", "success"), "--seeds", "0:7"

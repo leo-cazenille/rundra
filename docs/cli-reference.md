@@ -431,6 +431,11 @@ without submitting a job. It is intended for operator onboarding and route
 validation. `--scheduler-probe` remains a separate, explicitly resource-
 consuming check.
 
+Use `rundr nodes --target NAME [--node NODE] [--json]` for a
+[read-only node CPU snapshot](node-inventory.md) on Slurm, OpenPBS, HTCondor,
+or local. It reports scheduler CPU counts and logical threads separately, with
+pagination via `--limit` and `--offset`.
+
 `rundr doctor EXPERIMENT --offline` performs an additional cache-only audit for
 preparation. Use `--prepare-location local` to require client caches,
 `--prepare-location target --connect` to probe exact target-side cache keys, or

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -18,7 +19,7 @@ def _rundr(
     *arguments: str,
     timeout: float = 1200,
     expected_returncode: int = 0,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     completed = subprocess.run(
         (sys.executable, "-m", "rundra", *arguments, "--json"),
         cwd=_ROOT,
@@ -32,6 +33,23 @@ def _rundr(
     assert completed.returncode == expected_returncode, completed.stderr or document
     assert document["ok"] is True
     return document
+
+
+def test_docker_slurm_node_inventory(
+    docker_slurm_targets_source: Path, docker_slurm_target_name: str
+) -> None:
+    result = _rundr(
+        "nodes",
+        "--target",
+        docker_slurm_target_name,
+        "--targets-file",
+        str(docker_slurm_targets_source),
+        timeout=30,
+    )["nodes"]
+    assert result["backend"] == "slurm"
+    assert {node["name"] for node in result["items"]} == {"compute1", "compute2"}
+    assert all(node["cpu_total"] > 0 for node in result["items"])
+    assert all(node["logical_threads"] > 0 for node in result["items"])
 
 
 def test_docker_slurm_runs_one_thousand_tasks_on_compute_nodes(

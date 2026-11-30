@@ -841,6 +841,14 @@ availability state, configured time limit, and GRES text. When routes are
 configured, doctor checks that partitions exist and that route limits do not
 exceed scheduler limits. Pure `plan` never performs this query.
 
+The independent node inventory port exposes read-only per-node CPU snapshots
+through `rundr nodes` and MCP `list_nodes`. Slurm, OpenPBS, HTCondor, and local
+adapters provide their scheduler-visible rows using existing target
+connections. Logical threads and local process affinity are reported separately
+from scheduler CPU counts. Unknown counts are explicit. The query does not
+modify placement, scheduler state, or Run records. See
+[Node CPU inventory](node-inventory.md) for backend semantics.
+
 Routed plans use plan schema 9 and routed Runs use RunRecord schema 7. The full
 route policy and effective native partition are retained as provenance. M32
 does not implement usage budgets, dynamic queue selection, or multi-target

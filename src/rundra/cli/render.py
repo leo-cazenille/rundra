@@ -28,6 +28,7 @@ from rundra.cli.campaign_operations import (
 )
 from rundra.cli.capability_doctor import DoctorValue
 from rundra.cli.export_operations import ExportValue
+from rundra.cli.node_operations import NodesValue
 from rundra.cli.operations import (
     ArtifactsValue,
     AwaitRunsValue,
@@ -66,6 +67,7 @@ from rundra.persistence import receipt_document, record_to_dict
 from rundra.persistence.campaign_store import campaign_record_to_dict
 from rundra.results import OperationResult
 from rundra.scheduler_registry import scheduler_capabilities_document
+from rundra.schema_versions import NODES_SCHEMA
 
 _FORMAT_VERSION = 1
 
@@ -295,6 +297,30 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
             _target_document(value.targets[name], include_capabilities=True)
             for name in sorted(value.targets)
         ]
+    elif isinstance(value, NodesValue):
+        document["nodes"] = {
+            "target": value.target,
+            "backend": value.backend,
+            "observed_at": value.observed_at.isoformat(),
+            "offset": value.offset,
+            "limit": value.limit,
+            "total": value.total,
+            "next_offset": value.next_offset,
+            "items": [
+                {
+                    "name": item.name,
+                    "kind": item.kind,
+                    "host": item.host,
+                    "availability": item.availability,
+                    "cpu_total": item.cpu_total,
+                    "cpu_allocated": item.cpu_allocated,
+                    "cpu_idle": item.cpu_idle,
+                    "logical_threads": item.logical_threads,
+                    "local_affinity_cpus": item.local_affinity_cpus,
+                }
+                for item in value.items
+            ],
+        }
     elif isinstance(value, DoctorValue):
         document["doctor"] = {
             "mode": value.mode,
@@ -882,6 +908,34 @@ def render_human(result: OperationResult[Any]) -> str:
             for name in sorted(value.targets)
         )
         return "\n".join(lines)
+    if isinstance(value, NodesValue):
+        lines = [
+            f"Node inventory: {value.target} ({value.backend})",
+            f"Observed: {value.observed_at.isoformat()}",
+            f"Showing {len(value.items)} of {value.total} (offset {value.offset})",
+        ]
+        for node_row in value.items:
+            cpu_counts = (
+                ("total", node_row.cpu_total),
+                ("allocated", node_row.cpu_allocated),
+                ("idle", node_row.cpu_idle),
+                ("logical_threads", node_row.logical_threads),
+                ("local_affinity_cpus", node_row.local_affinity_cpus),
+            )
+            line = f"  {node_row.name} ({node_row.kind}, {node_row.availability})"
+            if node_row.host is not None and node_row.host != node_row.name:
+                line += f" host={node_row.host}"
+            lines.append(
+                line
+                + ": "
+                + " ".join(
+                    f"{key}={count if count is not None else 'unknown'}"
+                    for key, count in cpu_counts
+                )
+            )
+        if value.next_offset is not None:
+            lines.append(f"Next page: --offset {value.next_offset}")
+        return "\n".join(lines)
     if isinstance(value, DoctorValue):
         subject = (
             "installation" if value.target is None else f"target {value.target.name}"
@@ -1390,6 +1444,8 @@ def _result_format_version(value: object) -> int:
         return value.format_version
     if isinstance(value, TargetsValue):
         return value.format_version
+    if isinstance(value, NodesValue):
+        return NODES_SCHEMA.current
     if (
         isinstance(value, ValidationValue)
         and value.project is not None

@@ -38,6 +38,7 @@ from rundra.cli.campaign_operations import (
     campaign_wait_operation,
 )
 from rundra.cli.doctor import doctor_operation
+from rundra.cli.node_operations import DEFAULT_NODE_PAGE_SIZE, nodes_operation
 from rundra.cli.operations import (
     await_runs_operation,
     cancel_operation,
@@ -348,6 +349,20 @@ def build_server(
     def list_targets() -> dict[str, Any]:
         """List configured execution targets without contacting them."""
         return document(targets_operation(settings.targets_file))
+
+    @server.tool()
+    def list_nodes(
+        target: str,
+        node: str | None = None,
+        limit: int = DEFAULT_NODE_PAGE_SIZE,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Query one configured target for read-only per-node CPU capacity."""
+        return document(
+            nodes_operation(
+                settings.targets_file, target, node=node, limit=limit, offset=offset
+            )
+        )
 
     @server.tool()
     def doctor_target(target: str, connect: bool = False) -> dict[str, Any]:

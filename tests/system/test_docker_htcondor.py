@@ -14,6 +14,38 @@ FIXTURE = ROOT / "tests/system/docker_htcondor"
 TARGETS = Path(os.environ.get("RUNDRA_DOCKER_HTCONDOR_TARGETS_FILE", "/missing"))
 
 
+def test_docker_htcondor_node_inventory() -> None:
+    executable = shutil.which("rundr")
+    assert executable is not None
+    completed = subprocess.run(
+        (
+            executable,
+            "nodes",
+            "--target",
+            "docker-htcondor",
+            "--targets-file",
+            str(TARGETS),
+            "--json",
+        ),
+        cwd=ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+    result = json.loads(completed.stdout)["nodes"]
+    assert result["backend"] == "htcondor"
+    assert {node["name"].split(".", 1)[0] for node in result["items"]} == {
+        "execute1",
+        "execute2",
+    }
+    assert all(
+        node["kind"] == "machine" and node["cpu_total"] > 0 for node in result["items"]
+    )
+    assert all(node["logical_threads"] is None for node in result["items"])
+
+
 def test_htcondor_array_lifecycle_retrieval_and_compute_placement(
     tmp_path: Path,
 ) -> None:

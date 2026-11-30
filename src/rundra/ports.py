@@ -21,6 +21,7 @@ from rundra.domain.models import (
     Target,
     TaskId,
 )
+from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.scaling import TaskSpace
 from rundra.domain.states import ExecutionState
 from rundra.domain.storage import SlurmScratchPolicy
@@ -98,6 +99,21 @@ class SchedulerInventoryProvider(Protocol):
     """Optional read-only scheduler partition inventory capability."""
 
     def inventory(self) -> tuple[SchedulerPartition, ...]: ...
+
+
+@runtime_checkable
+class SchedulerNodeInventoryProvider(Protocol):
+    """Optional read-only node inventory, independent of partitions."""
+
+    def node_inventory(self) -> tuple[NodeCpuInfo, ...]: ...
+
+
+class NodeInventoryUnavailable(RuntimeError):
+    """The configured endpoint does not provide a usable inventory command."""
+
+
+class NodeInventoryQueryError(RuntimeError):
+    """A read-only inventory request failed or returned an invalid response."""
 
 
 class SchedulerSubmissionOutcome(StrEnum):

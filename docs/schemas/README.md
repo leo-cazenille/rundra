@@ -60,6 +60,11 @@ pure plan does not fetch them. The nested `plan.version` continues to describe
 the execution-plan representation independently.
 
 The [v30 CLI surface](cli-surface-v30.json) adds `retry` and `export`.
+
+The [v31 CLI surface](cli-surface-v31.json) adds `nodes`. Both that command
+and MCP `list_nodes` return the [node inventory v1](nodes-success-v1.json)
+document. Its `nodes` object contains the observation time and a page of
+node rows. Unknown CPU counts are null.
 Their version-1 result documents contain `retry` or `export` respectively.
 See the checked [retry preview](retry-preview-v1.json) and
 [export result](export-success-v1.json).

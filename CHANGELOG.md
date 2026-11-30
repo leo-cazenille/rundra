@@ -4,6 +4,12 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- `rundr nodes` and MCP `list_nodes` report read-only node CPU capacity on
+  Slurm, OpenPBS, HTCondor, and local targets. The results distinguish logical
+  threads from scheduler CPU counts and unknown values from zero.
+
 ## [0.1.8] - 2026-11-25
 
 ### Added
