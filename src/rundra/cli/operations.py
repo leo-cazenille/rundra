@@ -25,6 +25,7 @@ from rundra.adapters import (
     SSHPurger,
     SSHTransport,
 )
+from rundra.cli.run_explanation import RunExplanation, explain_record
 from rundra.config.errors import ConfigError
 from rundra.config.experiments import load_experiment
 from rundra.config.launch import (
@@ -322,6 +323,7 @@ class RunDiagnosticsValue:
     availability: str
     events: tuple[ExecutionDiagnostic, ...]
     truncated: bool
+    explanation: RunExplanation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +346,7 @@ class StatusValue:
     eta_seconds: float | None = None
     task_details_included: bool = True
     diagnostics: RunDiagnosticsValue | None = None
+    explanation: RunExplanation | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -2637,6 +2640,9 @@ def status_operation(
                             _run_store_operation_error(store_error, record.run.id),
                         )
                     continue
+                stale = explain_record(record).stale(
+                    str(record.run.id), record.run.state
+                )
                 return OperationResult.failure(
                     "status",
                     OperationError(
@@ -2650,8 +2656,21 @@ def status_operation(
                             )
                             + "; the Run was not cancelled and may still be active: "
                             + str(query_error)
+                            + (f". {stale.line()}" if retryable else "")
                         ),
                         {
+                            **(
+                                {
+                                    "stage": stale.stage,
+                                    "last_confirmed_state": record.run.state.value,
+                                    "evidence_at": stale.evidence_at,
+                                    "evidence_source": stale.evidence_source,
+                                    "next_command": stale.next_command
+                                    or f"rundr status {record.run.id}",
+                                }
+                                if retryable
+                                else {}
+                            ),
                             "run_id": str(record.run.id),
                             "retryable": retryable,
                             "attempts": attempts,
@@ -2780,7 +2799,10 @@ def wait_operation(
                 if timeout is not None and elapsed >= float(timeout):
                     if last_value is not None:
                         return OperationResult.success(
-                            "wait", WaitValue(last_value, False, True, float(elapsed))
+                            "wait",
+                            WaitValue(
+                                _stale_status(last_value), False, True, float(elapsed)
+                            ),
                         )
                     return OperationResult.failure("wait", status.error)
                 if consecutive_query_failures < query_failure_limit:
@@ -2844,6 +2866,14 @@ def wait_operation(
         if timeout is not None:
             delay = min(delay, max(0.0, float(timeout) - elapsed))
         sleeper(delay)
+
+
+def _stale_status(status: StatusValue) -> StatusValue:
+    if status.explanation is None:
+        return status
+    return replace(
+        status, explanation=status.explanation.stale(str(status.run_id), status.state)
+    )
 
 
 def await_runs_operation(
@@ -2928,8 +2958,11 @@ def await_runs_operation(
                 if record is not None:
                     status = replace(
                         status,
-                        diagnostics=_run_diagnostics(
-                            record, status.task_counts, transport=transport
+                        diagnostics=replace(
+                            _run_diagnostics(
+                                record, status.task_counts, transport=transport
+                            ),
+                            explanation=status.explanation,
                         ),
                     )
                 values.append(status)
@@ -2971,7 +3004,12 @@ def await_runs_operation(
                     ):
                         return complete(
                             AwaitRunsValue(
-                                last_statuses,
+                                tuple(
+                                    _stale_status(item)
+                                    if str(item.run_id) == run_id
+                                    else item
+                                    for item in last_statuses
+                                ),
                                 until,
                                 False,
                                 True,
@@ -3205,6 +3243,7 @@ def _run_diagnostics(
         truncated
         or len(record.scheduler_job_ids) > 16
         or len(record.allocated_nodes) > 16,
+        explain_record(record),
     )
 
 
@@ -4394,6 +4433,7 @@ def _status_value(
             else None
         ),
         task_details_included=include_tasks,
+        explanation=explain_record(record),
     )
 
 

@@ -1024,6 +1024,10 @@ def render_human(result: OperationResult[Any]) -> str:
             f"Run: {value.run_id}\nState: {value.state.value}\n"
             f"Retrieval: {value.retrieval_state.value}\nTasks: {counts}"
         )
+        if value.explanation is not None:
+            summary += f"\n{value.explanation.line()}"
+            if value.explanation.next_command:
+                summary += f"\nNext: {value.explanation.next_command}"
         if value.preparation is not None:
             preparation_status = value.preparation
             summary += (
@@ -1087,6 +1091,10 @@ def render_human(result: OperationResult[Any]) -> str:
         for item in value.statuses:
             if item.diagnostics is not None:
                 lines.extend(_diagnostic_event_lines(item.diagnostics))
+            elif item.explanation is not None:
+                lines.append(f"  {item.explanation.line()}")
+                if item.explanation.next_command:
+                    lines.append(f"  Next: {item.explanation.next_command}")
         return "\n".join(lines)
     if isinstance(value, CancelValue):
         status = value.status
@@ -2026,6 +2034,19 @@ def _scheduler_job_roles_document(record: RunRecord) -> dict[str, Any]:
 
 def _diagnostics_document(value: RunDiagnosticsValue) -> dict[str, Any]:
     return {
+        **(
+            {
+                "explanation": {
+                    "stage": value.explanation.stage,
+                    "message": value.explanation.message,
+                    "evidence_at": value.explanation.evidence_at,
+                    "evidence_source": value.explanation.evidence_source,
+                    "next_command": value.explanation.next_command,
+                }
+            }
+            if value.explanation is not None
+            else {}
+        ),
         "format_version": 1,
         "run_id": str(value.run_id),
         "state": value.state.value,
@@ -2060,6 +2081,10 @@ def _diagnostic_event_lines(value: RunDiagnosticsValue) -> list[str]:
     ]
     if not lines:
         lines.append(f"  {value.run_id}: diagnostic events {value.availability}")
+    if value.explanation is not None:
+        lines.append(f"  {value.explanation.line()}")
+        if value.explanation.next_command:
+            lines.append(f"  Next: {value.explanation.next_command}")
     if value.truncated:
         lines.append(f"  {value.run_id}: report truncated")
     return lines

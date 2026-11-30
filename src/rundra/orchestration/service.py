@@ -2240,6 +2240,7 @@ def _compact_observed_record(
         raise ValueError("Compact Run is missing TaskSpace persistence metadata")
     if record.task_state_store.name != task_store.path(record.run.id).name:
         raise ValueError("Compact Run references another Task state sidecar")
+    record = _stamp_scheduler_observation(record, observed_at)
     states = task_store.all_states(record.run.id)
     reference_ids = tuple(
         dict.fromkeys(
@@ -2649,6 +2650,16 @@ def _observed_record(
     )
 
 
+def _stamp_scheduler_observation(record: RunRecord, observed_at: datetime) -> RunRecord:
+    return replace(
+        record,
+        scheduler_metadata={
+            **record.scheduler_metadata,
+            "last_scheduler_observation_at": observed_at.isoformat(),
+        },
+    )
+
+
 def _observed_records(
     record: RunRecord,
     task_observations: tuple[tuple[TaskId, SchedulerObservation], ...],
@@ -2658,6 +2669,7 @@ def _observed_records(
     expected_task_ids = {task.id for task in record.run.tasks}
     if not observations or not set(observations).issubset(expected_task_ids):
         raise ValueError("Scheduler observations contain no known Run Tasks")
+    record = _stamp_scheduler_observation(record, observed_at)
     tasks = tuple(
         replace(
             task,
