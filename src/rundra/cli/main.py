@@ -74,6 +74,7 @@ from rundra.cli.progress import (
 )
 from rundra.cli.render import render_human, render_json
 from rundra.cli.retry_operations import RetryValue, retry_operation
+from rundra.cli.usage_operations import DEFAULT_USAGE_LIMIT, usage_operation
 from rundra.config.campaigns import is_campaign_source
 from rundra.config.targets import builtin_targets_source
 from rundra.domain.campaigns import CampaignId, CampaignRecord, CampaignSubmissionState
@@ -105,6 +106,7 @@ _COMMANDS = (
     "logs",
     "fetch",
     "inspect",
+    "usage",
     "cancel",
     "purge",
     "doctor",
@@ -431,6 +433,19 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--diagnostics", action="store_true")
     _add_store_option(inspect)
     _add_json_option(inspect)
+
+    usage = subparsers.add_parser(
+        "usage", help="read job or Task resource measurements"
+    )
+    usage.add_argument("run_id")
+    usage_scope = usage.add_mutually_exclusive_group()
+    usage_scope.add_argument("--tasks", action="store_true")
+    usage_scope.add_argument("--task", help="exact Task ID")
+    usage_scope.add_argument("--preparation", action="store_true")
+    usage.add_argument("--offset", type=int, default=0)
+    usage.add_argument("--limit", type=int, default=DEFAULT_USAGE_LIMIT)
+    _add_store_option(usage)
+    _add_json_option(usage)
 
     cancel = subparsers.add_parser(
         "cancel", help="cancel active scheduler work for a Run"
@@ -1535,6 +1550,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     else None
                 ),
             )
+    elif arguments.command == "usage":
+        result = usage_operation(
+            arguments.run_id,
+            JsonRunStore(arguments.data_dir),
+            task_store=SqliteTaskStore(arguments.data_dir),
+            tasks=arguments.tasks,
+            task=arguments.task,
+            preparation=arguments.preparation,
+            offset=arguments.offset,
+            limit=arguments.limit,
+        )
     elif arguments.command == "cancel":
         if _is_campaign_id(arguments.run_id):
             result = campaign_cancel_operation(

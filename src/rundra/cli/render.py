@@ -52,6 +52,7 @@ from rundra.cli.operations import (
     WaitValue,
 )
 from rundra.cli.retry_operations import RetryValue
+from rundra.cli.usage_operations import UsageValue, render_usage, usage_document
 from rundra.domain.models import Artifact, Command, ResourceRequest, Target, Task
 from rundra.domain.preparation import (
     PreparationImage,
@@ -67,7 +68,7 @@ from rundra.persistence import receipt_document, record_to_dict
 from rundra.persistence.campaign_store import campaign_record_to_dict
 from rundra.results import OperationResult
 from rundra.scheduler_registry import scheduler_capabilities_document
-from rundra.schema_versions import NODES_SCHEMA
+from rundra.schema_versions import NODES_SCHEMA, USAGE_SCHEMA
 
 _FORMAT_VERSION = 1
 
@@ -284,6 +285,8 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
         document["plan"] = _plan_document(value.plan)
         if value.required_outputs:
             document["plan"]["required_outputs"] = list(value.required_outputs)
+        if value.measure_tasks:
+            document["plan"]["measure_tasks"] = True
         document["source_snapshot"] = (
             None
             if value.source_snapshot is None
@@ -321,6 +324,8 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                 for item in value.items
             ],
         }
+    elif isinstance(value, UsageValue):
+        document["usage"] = usage_document(value)
     elif isinstance(value, DoctorValue):
         document["doctor"] = {
             "mode": value.mode,
@@ -899,7 +904,11 @@ def render_human(result: OperationResult[Any]) -> str:
                 "source/config/image staged per allocation, "
                 "outputs copied back after each task"
             )
+        if value.measure_tasks:
+            rendered += "\nTask measurements: enabled (GNU Time on execution host)"
         return _with_launch(rendered, value.launch)
+    if isinstance(value, UsageValue):
+        return render_usage(value)
     if isinstance(value, TargetsValue):
         lines = ["Configured targets:"]
         lines.extend(
@@ -1446,6 +1455,8 @@ def _result_format_version(value: object) -> int:
         return value.format_version
     if isinstance(value, NodesValue):
         return NODES_SCHEMA.current
+    if isinstance(value, UsageValue):
+        return USAGE_SCHEMA.current
     if (
         isinstance(value, ValidationValue)
         and value.project is not None

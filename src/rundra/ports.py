@@ -25,6 +25,7 @@ from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.scaling import TaskSpace
 from rundra.domain.states import ExecutionState
 from rundra.domain.storage import SlurmScratchPolicy
+from rundra.domain.usage import ResourceUsage
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +115,19 @@ class NodeInventoryUnavailable(RuntimeError):
 
 class NodeInventoryQueryError(RuntimeError):
     """A read-only inventory request failed or returned an invalid response."""
+
+
+@runtime_checkable
+class SchedulerUsageProvider(Protocol):
+    """Read available resource measurements for explicitly selected jobs."""
+
+    def job_usage(
+        self, references: tuple[str, ...], *, live: bool
+    ) -> Mapping[str, ResourceUsage]: ...
+
+
+class UsageQueryError(RuntimeError):
+    """Scheduler accounting or Task measurements could not be read."""
 
 
 class SchedulerSubmissionOutcome(StrEnum):

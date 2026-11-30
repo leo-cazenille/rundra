@@ -61,6 +61,7 @@ from rundra.orchestration.preparation import (
 from rundra.orchestration.progress import ProgressEvent, ProgressObserver, ProgressPhase
 from rundra.orchestration.routing import route_scheduler_resources
 from rundra.orchestration.shards import read_verified_shard_index
+from rundra.orchestration.task_usage import measure_task_command
 from rundra.persistence.base import CompactRunStore, RunStore
 from rundra.persistence.errors import RunStoreError
 from rundra.persistence.submission_store import (
@@ -1332,6 +1333,7 @@ class OrchestrationService:
                         workspace=workspace,
                         task_id=str(unit.task_id),
                         seed=str(unit.seed),
+                        measure=request.experiment.measure_tasks,
                     ),
                 )
                 for unit in (() if compact_units else units)
@@ -1344,6 +1346,7 @@ class OrchestrationService:
                     workspace=workspace,
                     task_id=_COMPACT_TASK_ID,
                     seed=_COMPACT_SEED,
+                    measure=request.experiment.measure_tasks,
                 )
                 for unit in compact_units
             )
@@ -2954,8 +2957,13 @@ def _build_task_command(
     workspace: StagedWorkspace,
     task_id: str,
     seed: str,
+    measure: bool = False,
 ) -> Command:
     command = runtime.build_command(request)
+    if measure:
+        command = measure_task_command(
+            command, metadata_root=workspace.metadata, task_id=task_id
+        )
     if not paths:
         return command
     output_root = next(

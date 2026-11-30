@@ -436,6 +436,12 @@ Use `rundr nodes --target NAME [--node NODE] [--json]` for a
 or local. It reports scheduler CPU counts and logical threads separately, with
 pagination via `--limit` and `--offset`.
 
+`rundr usage RUN_ID` reads job accounting. `--preparation` selects the
+preparation job, and `--tasks` or `--task TASK_ID` reads measurements from
+experimental Runs that opted in. See
+[Job and Task resource usage](resource-usage.md) for the configuration,
+backend limits, and matching MCP tool.
+
 `rundr doctor EXPERIMENT --offline` performs an additional cache-only audit for
 preparation. Use `--prepare-location local` to require client caches,
 `--prepare-location target --connect` to probe exact target-side cache keys, or

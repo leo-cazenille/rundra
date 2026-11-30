@@ -8,6 +8,7 @@ from math import ceil
 from pathlib import PurePath
 
 from rundra.adapters._remote_shell import serialize_remote_command
+from rundra.adapters.job_usage import pbs_job_usage
 from rundra.adapters.node_inventory import pbs_node_inventory
 from rundra.adapters.slurm import (
     render_slurm_bundle_manifest,
@@ -16,6 +17,7 @@ from rundra.adapters.slurm import (
 from rundra.domain.models import Command, NativeValue, ResourceRequest
 from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.states import ExecutionState
+from rundra.domain.usage import ResourceUsage
 from rundra.ports import (
     CommandResult,
     CompactSchedulerArrayRequest,
@@ -166,6 +168,11 @@ class OpenPBSScheduler:
 
     def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
         return pbs_node_inventory(self._transport)
+
+    def job_usage(
+        self, references: tuple[str, ...], *, live: bool
+    ) -> dict[str, ResourceUsage]:
+        return pbs_job_usage(self._transport, references, executable=self._qstat)
 
     def submit(self, group: SchedulerGroup) -> SchedulerSubmission:
         return self._submit(group, dependency=None)

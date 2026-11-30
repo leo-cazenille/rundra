@@ -9,10 +9,12 @@ from pathlib import PurePath
 from shlex import quote
 
 from rundra.adapters._remote_shell import serialize_remote_command
+from rundra.adapters.job_usage import htcondor_job_usage
 from rundra.adapters.node_inventory import htcondor_node_inventory
 from rundra.domain.models import Command, NativeValue, ResourceRequest
 from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.states import ExecutionState
+from rundra.domain.usage import ResourceUsage
 from rundra.ports import (
     CommandResult,
     SchedulerArrayRequest,
@@ -137,6 +139,17 @@ class HTCondorScheduler:
 
     def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
         return htcondor_node_inventory(self._transport)
+
+    def job_usage(
+        self, references: tuple[str, ...], *, live: bool
+    ) -> dict[str, ResourceUsage]:
+        return htcondor_job_usage(
+            self._transport,
+            references,
+            active_command=self._q_command,
+            history_command=self._history_command,
+            live=live,
+        )
 
     def submit(self, group: SchedulerGroup) -> SchedulerSubmission:
         if type(group) is not SchedulerGroup or len(group.units) != 1:

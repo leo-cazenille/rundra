@@ -334,6 +334,17 @@ class SqliteTaskStore:
                 )
             )
 
+    def distinct_scheduler_ids(self, run_id: RunId) -> tuple[str, ...]:
+        """Read each persisted worker allocation once without loading Tasks."""
+        with self._open_existing(run_id) as connection:
+            return tuple(
+                row[0]
+                for row in connection.execute(
+                    "SELECT scheduler_id FROM task_state WHERE scheduler_id IS NOT NULL "
+                    "GROUP BY scheduler_id ORDER BY MIN(ordinal)"
+                )
+            )
+
     def initialize_compact_submission(
         self,
         run_id: RunId,

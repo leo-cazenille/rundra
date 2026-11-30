@@ -61,6 +61,7 @@ from rundra.cli.operations import (
     wait_operation,
 )
 from rundra.cli.render import result_document
+from rundra.cli.usage_operations import DEFAULT_USAGE_LIMIT, usage_operation
 from rundra.config.campaigns import is_campaign_source
 from rundra.domain.campaigns import (
     CampaignId,
@@ -773,6 +774,29 @@ def build_server(
             )
         return document(
             tasks_operation(run_id, store(), task_store(), offset=offset, limit=limit)
+        )
+
+    @server.tool()
+    def get_usage(
+        run_id: str,
+        tasks: bool = False,
+        task: str | None = None,
+        preparation: bool = False,
+        offset: int = 0,
+        limit: int = DEFAULT_USAGE_LIMIT,
+    ) -> dict[str, Any]:
+        """Read one page of Run job accounting or opted-in Task measurements."""
+        return document(
+            usage_operation(
+                run_id,
+                store(),
+                task_store=task_store(),
+                tasks=tasks,
+                task=task,
+                preparation=preparation,
+                offset=offset,
+                limit=limit,
+            )
         )
 
     @server.tool()

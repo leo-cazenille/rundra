@@ -65,6 +65,10 @@ The [v31 CLI surface](cli-surface-v31.json) adds `nodes`. Both that command
 and MCP `list_nodes` return the [node inventory v1](nodes-success-v1.json)
 document. Its `nodes` object contains the observation time and a page of
 node rows. Unknown CPU counts are null.
+
+The [v32 CLI surface](cli-surface-v32.json) adds `usage`. The command and
+MCP `get_usage` both return [usage v1](usage-success-v1.json). It separates
+job, preparation, and Task scopes and uses null for unavailable metrics.
 Their version-1 result documents contain `retry` or `export` respectively.
 See the checked [retry preview](retry-preview-v1.json) and
 [export result](export-success-v1.json).

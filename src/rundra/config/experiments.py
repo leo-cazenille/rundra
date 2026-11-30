@@ -32,7 +32,16 @@ from rundra.schema_versions import EXPERIMENT_CONFIG_SCHEMA
 from rundra.security import is_credential_field
 
 _ROOT_FIELDS = frozenset(
-    {"version", "experiment", "command", "container", "resources", "outputs", "sync"}
+    {
+        "version",
+        "experiment",
+        "command",
+        "container",
+        "resources",
+        "outputs",
+        "sync",
+        "measure_tasks",
+    }
 )
 _MEMORY_PATTERN = re.compile(r"([1-9][0-9]*)(B|KiB|MiB|GiB|TiB)\Z")
 _MEMORY_FACTORS = {
@@ -76,6 +85,19 @@ def load_experiment(source: Path) -> ExperimentSpec:
     )
     outputs, required_outputs = _output_section(document, version, source)
     sync_excludes = _nested_string_list(document, "sync", "exclude", source)
+    measure_tasks = False
+    if "measure_tasks" in document:
+        path = ("measure_tasks",)
+        if version < 2:
+            fail(
+                source=source,
+                path=path,
+                code="UNKNOWN_FIELD",
+                message="measure_tasks requires experiment version 2",
+            )
+        measure_tasks = expect_boolean(
+            document["measure_tasks"], source=source, path=path
+        )
     return ExperimentSpec(
         version=version,
         name=experiment,
@@ -85,6 +107,7 @@ def load_experiment(source: Path) -> ExperimentSpec:
         outputs=outputs,
         sync_excludes=sync_excludes,
         required_outputs=required_outputs,
+        measure_tasks=measure_tasks,
     )
 
 

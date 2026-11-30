@@ -645,6 +645,7 @@ class PlanValue:
     source_snapshot: SourceSnapshotPreview | None = None
     format_version: int = PLAN_SCHEMA.current
     required_outputs: tuple[str, ...] = ()
+    measure_tasks: bool = False
 
     def __post_init__(self) -> None:
         if type(self.plan) is not ExecutionPlan:
@@ -1115,6 +1116,7 @@ def plan_operation(
                 launch,
                 source_snapshot,
                 required_outputs=experiment.required_outputs,
+                measure_tasks=experiment.measure_tasks,
             ),
         )
     except ConfigError as error:

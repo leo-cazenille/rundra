@@ -41,6 +41,7 @@ TARGET_CONFIG_SCHEMA = SchemaVersions(
 )
 REFERENCE_MANIFEST_SCHEMA = SchemaVersions(1, frozenset({1}))
 AWAIT_SCHEMA = SchemaVersions(1, frozenset({1}))
+USAGE_SCHEMA = SchemaVersions(1, frozenset({1}))
 
 PUBLIC_SCHEMA_VERSIONS: Final = MappingProxyType(
     {
@@ -59,6 +60,7 @@ PUBLIC_SCHEMA_VERSIONS: Final = MappingProxyType(
         "status": STATUS_SCHEMA,
         "targets_config": TARGET_CONFIG_SCHEMA,
         "tasks": TASKS_SCHEMA,
+        "usage": USAGE_SCHEMA,
         "user_config": USER_CONFIG_SCHEMA,
     }
 )

@@ -849,6 +849,13 @@ from scheduler CPU counts. Unknown counts are explicit. The query does not
 modify placement, scheduler state, or Run records. See
 [Node CPU inventory](node-inventory.md) for backend semantics.
 
+The separate scheduler usage port queries concrete allocation identities from
+saved Run state. It does not infer logical-Task consumption from a worker
+allocation. With experiment v2 `measure_tasks: true`, the staged command
+boundary can publish bounded per-Task samples in shared Run metadata.
+Accounting and Task measurement are optional observations with explicit
+source and memory scope. See [Job and Task resource usage](resource-usage.md).
+
 Routed plans use plan schema 9 and routed Runs use RunRecord schema 7. The full
 route policy and effective native partition are retained as provenance. M32
 does not implement usage budgets, dynamic queue selection, or multi-target

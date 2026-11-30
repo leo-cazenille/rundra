@@ -558,6 +558,7 @@ def _experiment_to_dict(experiment: ExperimentSpec) -> JsonObject:
             if experiment.version == 2
             else {}
         ),
+        **({"measure_tasks": True} if experiment.measure_tasks else {}),
     }
 
 
@@ -755,6 +756,11 @@ def _parse_experiment(value: object, *, path: str) -> ExperimentSpec:
                 "outputs",
                 "sync_excludes",
                 *({"required_outputs"} if version_two else ()),
+                *(
+                    {"measure_tasks"}
+                    if version_two and "measure_tasks" in document
+                    else ()
+                ),
             }
         ),
         path=path,
@@ -776,6 +782,9 @@ def _parse_experiment(value: object, *, path: str) -> ExperimentSpec:
                 )
                 if version_two
                 else ()
+            ),
+            measure_tasks=_boolean(
+                document.get("measure_tasks", False), path=f"{path}.measure_tasks"
             ),
         )
     except RunRecordFormatError:

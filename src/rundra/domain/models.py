@@ -167,12 +167,17 @@ class ExperimentSpec:
     outputs: tuple[str, ...] = ()
     sync_excludes: tuple[str, ...] = ()
     required_outputs: tuple[str, ...] = ()
+    measure_tasks: bool = False
 
     def __post_init__(self) -> None:
         if type(self.version) is not int:
             raise TypeError("ExperimentSpec version must be an integer")
         if self.version < 1:
             raise ValueError("ExperimentSpec version must be positive")
+        if type(self.measure_tasks) is not bool:
+            raise TypeError("ExperimentSpec measure_tasks must be boolean")
+        if self.measure_tasks and self.version < 2:
+            raise ValueError("Task measurement requires experiment version 2")
         if type(self.name) is not str:
             raise TypeError("ExperimentSpec name must be a string")
         if not self.name.strip():

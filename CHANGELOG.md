@@ -9,6 +9,9 @@ All notable user-visible changes are recorded here.
 - `rundr nodes` and MCP `list_nodes` report read-only node CPU capacity on
   Slurm, OpenPBS, HTCondor, and local targets. The results distinguish logical
   threads from scheduler CPU counts and unknown values from zero.
+- `rundr usage` and MCP `get_usage` expose read-only Slurm, OpenPBS, and
+  HTCondor accounting. Experiment v2 can opt in to individual Task
+  measurements with `measure_tasks: true`.
 
 ## [0.1.8] - 2026-11-25
 
