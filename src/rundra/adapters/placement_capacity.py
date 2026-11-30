@@ -27,7 +27,7 @@ def _bytes(value: object) -> int | None:
     match = re.fullmatch(r"([0-9]{1,18})([kmgt]?)b", str(value).lower())
     if match is None:
         return None
-    return int(match[1]) * 1024 ** ("", "k", "m", "g", "t").index(match[2])
+    return int(match[1]) << (10 * ("", "k", "m", "g", "t").index(match[2]))
 
 
 def _shape(request: ResourceRequest) -> tuple[int, int]:
