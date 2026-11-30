@@ -35,7 +35,8 @@ RUN cd /tmp/openpbs \
 
 RUN ln --symbolic /opt/pbs/bin/qsub /usr/local/bin/qsub \
     && ln --symbolic /opt/pbs/bin/qstat /usr/local/bin/qstat \
-    && ln --symbolic /opt/pbs/bin/qdel /usr/local/bin/qdel
+    && ln --symbolic /opt/pbs/bin/qdel /usr/local/bin/qdel \
+    && ln --symbolic /opt/pbs/bin/pbsnodes /usr/local/bin/pbsnodes
 
 ENV PATH="/opt/pbs/bin:/opt/pbs/sbin:${PATH}"
 COPY entrypoint.sh /opt/rundra-pbs/entrypoint.sh
