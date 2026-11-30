@@ -29,7 +29,7 @@ from rundra.domain.preparation import (
     PreparationImageDefinition,
     PreparationRecord,
 )
-from rundra.domain.records import RunRecord
+from rundra.domain.records import LAST_SCHEDULER_OBSERVATION_AT, RunRecord
 from rundra.domain.scaling import CompactRun, TaskSpace
 from rundra.domain.states import (
     ExecutionState,
@@ -2655,7 +2655,7 @@ def _stamp_scheduler_observation(record: RunRecord, observed_at: datetime) -> Ru
         record,
         scheduler_metadata={
             **record.scheduler_metadata,
-            "last_scheduler_observation_at": observed_at.isoformat(),
+            LAST_SCHEDULER_OBSERVATION_AT: observed_at.isoformat(),
         },
     )
 

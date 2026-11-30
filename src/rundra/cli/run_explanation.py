@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from rundra.domain.records import RunRecord
+from rundra.domain.records import LAST_SCHEDULER_OBSERVATION_AT, RunRecord
 from rundra.domain.states import ExecutionState
 
 
@@ -33,7 +33,7 @@ class RunExplanation:
 
 def explain_record(record: RunRecord) -> RunExplanation:
     run = record.run
-    updated = record.scheduler_metadata.get("last_scheduler_observation_at")
+    updated = record.scheduler_metadata.get(LAST_SCHEDULER_OBSERVATION_AT)
     if record.completed_at is not None:
         at, source = record.completed_at.isoformat(), "completion"
     elif isinstance(updated, str):

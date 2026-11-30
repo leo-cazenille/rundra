@@ -14,6 +14,8 @@ from rundra.domain.scaling import CompactRun, TaskSpace
 from rundra.domain.states import RetrievalState
 from rundra.schema_versions import RUN_RECORD_SCHEMA
 
+LAST_SCHEDULER_OBSERVATION_AT = "last_scheduler_observation_at"
+
 
 def _freeze_strings(value: object, *, field_name: str) -> tuple[str, ...]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):

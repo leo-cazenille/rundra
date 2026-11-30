@@ -7,10 +7,12 @@ import stat
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from rundra.domain.models import RunId, Task
-from rundra.domain.records import RunRecord
+from rundra.domain.records import LAST_SCHEDULER_OBSERVATION_AT, RunRecord
 from rundra.domain.states import (
     validate_execution_transition,
     validate_retrieval_transition,
@@ -83,10 +85,17 @@ class JsonRunStore:
             previous = self.load(record.run.id)
             if previous == record:
                 return
-            if previous != expected:
+            if (
+                previous != expected
+                and not _only_observation_time_differs(previous, expected)
+                and not _only_observation_time_differs(previous, record)
+            ):
                 raise RunStoreConflictError(
                     f"Run {record.run.id} changed since it was loaded"
                 )
+            record = _preserve_latest_observation(previous, record)
+            if previous == record:
+                return
             self._validate_update(previous, record)
             temporary = self._write_temporary(record)
             destination = self._record_path(record.run.id)
@@ -306,6 +315,48 @@ class JsonRunStore:
     def _require_record(record: RunRecord) -> None:
         if type(record) is not RunRecord:
             raise TypeError("JsonRunStore requires a RunRecord")
+
+
+def _only_observation_time_differs(left: RunRecord, right: RunRecord) -> bool:
+    """Ignore only the advisory polling timestamp during compare-and-swap."""
+    key = LAST_SCHEDULER_OBSERVATION_AT
+    if left.scheduler_metadata.get(key) == right.scheduler_metadata.get(key):
+        return False
+    left_metadata = dict(left.scheduler_metadata)
+    right_metadata = dict(right.scheduler_metadata)
+    left_metadata.pop(key, None)
+    right_metadata.pop(key, None)
+    return (
+        left_metadata == right_metadata
+        and replace(left, scheduler_metadata=right.scheduler_metadata) == right
+    )
+
+
+def _observation_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
+
+
+def _preserve_latest_observation(previous: RunRecord, record: RunRecord) -> RunRecord:
+    key = LAST_SCHEDULER_OBSERVATION_AT
+    previous_value = previous.scheduler_metadata.get(key)
+    current_value = record.scheduler_metadata.get(key)
+    if not isinstance(previous_value, str) or previous_value == current_value:
+        return record
+    previous_time = _observation_time(previous_value)
+    current_time = _observation_time(current_value)
+    if previous_time is None or (
+        current_time is not None and current_time >= previous_time
+    ):
+        return record
+    return replace(
+        record, scheduler_metadata={**record.scheduler_metadata, key: previous_value}
+    )
 
 
 def _task_definition(task: Task) -> tuple[object, ...]:

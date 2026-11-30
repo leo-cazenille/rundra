@@ -10,7 +10,7 @@ from typing import TextIO
 import pytest
 
 import rundra.persistence.json_store as json_store
-from rundra.domain.records import RunRecord
+from rundra.domain.records import LAST_SCHEDULER_OBSERVATION_AT, RunRecord
 from rundra.persistence import (
     JsonRunStore,
     RunAlreadyExistsError,
@@ -222,3 +222,34 @@ def test_concurrent_identical_updates_are_idempotent(tmp_path: Path) -> None:
             future.result()
 
     assert JsonRunStore(tmp_path).load(original.run.id) == desired
+
+
+def test_observation_timestamps_do_not_conflict_or_regress(tmp_path: Path) -> None:
+    original = _record()
+    key = LAST_SCHEDULER_OBSERVATION_AT
+    newer = replace(
+        original,
+        scheduler_metadata={
+            **original.scheduler_metadata,
+            key: "2026-08-29T12:00:02+00:00",
+        },
+    )
+    older = replace(
+        newer,
+        scheduler_metadata={
+            **newer.scheduler_metadata,
+            key: "2026-08-29T12:00:01+00:00",
+        },
+    )
+    store = JsonRunStore(tmp_path)
+    store.create(original)
+    store.update(newer, expected=original)
+    store.update(older, expected=original)
+    assert store.load(original.run.id) == newer
+
+    changed = replace(newer, initiator="first-writer")
+    store.update(replace(original, initiator="first-writer"), expected=original)
+    store.update(replace(older, initiator="first-writer"), expected=original)
+    with pytest.raises(RunStoreConflictError):
+        store.update(replace(older, initiator="stale-writer"), expected=original)
+    assert store.load(original.run.id) == changed
