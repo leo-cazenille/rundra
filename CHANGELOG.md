@@ -4,6 +4,8 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-11-30
+
 ### Added
 
 - `rundr nodes` and MCP `list_nodes` report read-only node CPU capacity on
@@ -12,10 +14,6 @@ All notable user-visible changes are recorded here.
 - `rundr usage` and MCP `get_usage` expose read-only Slurm, OpenPBS, and
   HTCondor accounting. Experiment v2 can opt in to individual Task
   measurements with `measure_tasks: true`.
-
-## [0.1.8] - 2026-11-25
-
-### Added
 
 - Static campaigns run explicit seed assignments across configured targets.
   Plan and submit a named campaign from project schema v7 or a standalone
