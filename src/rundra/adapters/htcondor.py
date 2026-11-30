@@ -11,6 +11,7 @@ from shlex import quote
 from rundra.adapters._remote_shell import serialize_remote_command
 from rundra.adapters.job_usage import htcondor_job_usage
 from rundra.adapters.node_inventory import htcondor_node_inventory
+from rundra.adapters.placement_capacity import condor_placement_inventory
 from rundra.domain.models import Command, NativeValue, ResourceRequest
 from rundra.domain.node_inventory import NodeCpuInfo
 from rundra.domain.states import ExecutionState
@@ -20,6 +21,7 @@ from rundra.ports import (
     SchedulerArrayRequest,
     SchedulerGroup,
     SchedulerObservation,
+    SchedulerPartition,
     SchedulerReference,
     SchedulerSubmission,
     SchedulerSubmissionFailure,
@@ -139,6 +141,11 @@ class HTCondorScheduler:
 
     def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
         return htcondor_node_inventory(self._transport)
+
+    def placement_inventory(
+        self, request: ResourceRequest
+    ) -> tuple[SchedulerPartition, ...]:
+        return condor_placement_inventory(self._transport, request)
 
     def job_usage(
         self, references: tuple[str, ...], *, live: bool

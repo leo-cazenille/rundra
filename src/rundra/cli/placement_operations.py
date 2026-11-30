@@ -15,6 +15,7 @@ from rundra.cli.campaign_operations import (
 )
 from rundra.cli.capability_doctor import (
     _scheduler_inventory,
+    _transport,
 )
 from rundra.cli.capability_doctor import (
     doctor_operation as capability_doctor_operation,
@@ -46,11 +47,18 @@ from rundra.config.placement import (
 )
 from rundra.config.targets import load_targets_config
 from rundra.domain.campaigns import CampaignFailurePolicy, valid_campaign_launch_name
+from rundra.domain.models import ResourceRequest
 from rundra.domain.placement import PlacementDecision, PlacementTargetDecision
 from rundra.domain.scaling import SeedRange
-from rundra.ports import SchedulerPartition
+from rundra.ports import (
+    NodeInventoryQueryError,
+    NodeInventoryUnavailable,
+    PlacementCapacityUnknown,
+    SchedulerPartition,
+    SchedulerPlacementProvider,
+)
 from rundra.results import OperationError, OperationResult
-from rundra.scheduler_registry import scheduler_capabilities
+from rundra.scheduler_registry import scheduler_capabilities, scheduler_for_target
 
 type PlacementObserver = Callable[
     [Path, str], OperationResult[tuple[SchedulerPartition, ...]]
@@ -300,7 +308,6 @@ def placement_plan_operation(
     seed_start, seed_stop = bounds
     seed_count = seed_stop - seed_start + 1
     normalized_seeds = f"{seed_start}:{seed_stop}"
-    active_observer = observer or _observe_target
     observed_at = clock()
     if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None:
         raise TypeError("Placement clock must return a timezone-aware datetime")
@@ -363,10 +370,23 @@ def placement_plan_operation(
                 PlacementTargetDecision(candidate, False, "scheduler is synchronous")
             )
             continue
-        observation = active_observer(resolved_targets_file, candidate)
+        observation = (
+            observer(resolved_targets_file, candidate)
+            if observer is not None
+            else _observe_target(
+                resolved_targets_file,
+                candidate,
+                execution_plan.worker_resources or execution_plan.units[0].resources,
+            )
+        )
         if not observation.ok:
             reason = (
-                observation.error.code.lower() if observation.error else "unreachable"
+                observation.error.message
+                if observation.error
+                and observation.error.code == "PLACEMENT_CAPACITY_UNKNOWN"
+                else observation.error.code.lower()
+                if observation.error
+                else "unreachable"
             )
             decisions.append(PlacementTargetDecision(candidate, False, reason))
             continue
@@ -619,7 +639,7 @@ def _policy(name: str, project: ProjectLaunchConfig | None) -> PlacementPolicy:
 
 
 def _observe_target(
-    targets_file: Path, target_name: str
+    targets_file: Path, target_name: str, request: ResourceRequest
 ) -> OperationResult[tuple[SchedulerPartition, ...]]:
     checked = target_doctor_operation(targets_file, target_name, connect=True)
     if not checked.ok or checked.value is None:
@@ -630,7 +650,25 @@ def _observe_target(
         return _failure(
             "PLACEMENT_TARGET_UNREACHABLE", "Target capability check failed"
         )
-    inventory, checks = _scheduler_inventory(checked.value.target)
+    target = checked.value.target
+    if target.scheduler.kind != "slurm":
+        try:
+            scheduler = scheduler_for_target(target, _transport(target))
+            if not isinstance(scheduler, SchedulerPlacementProvider):
+                raise PlacementCapacityUnknown(
+                    "scheduler does not report eligibility for the requested allocation"
+                )
+            return OperationResult.success(
+                "plan", scheduler.placement_inventory(request)
+            )
+        except PlacementCapacityUnknown as error:
+            return _failure("PLACEMENT_CAPACITY_UNKNOWN", str(error))
+        except (NodeInventoryQueryError, NodeInventoryUnavailable, OSError, ValueError):
+            return _failure(
+                "PLACEMENT_CAPACITY_UNKNOWN",
+                "scheduler capacity evidence is unreadable",
+            )
+    inventory, checks = _scheduler_inventory(target)
     if any(item.status == "fail" for item in checks):
         return _failure(
             "PLACEMENT_INVENTORY_FAILED", "Scheduler inventory query failed"
@@ -681,6 +719,9 @@ def _contiguous_seed_bounds(inputs: ResolvedRunInputs) -> tuple[int, int] | None
 def _selected_partition(plan: Any) -> str | None:
     worker = plan.worker_resources
     resources = worker if worker is not None else plan.units[0].resources
+    if plan.target.scheduler.kind == "pbs":
+        queue = resources.native.get("pbs", {}).get("queue")
+        return queue if isinstance(queue, str) else None
     slurm = resources.native.get("slurm", {})
     partition = slurm.get("partition")
     return partition if isinstance(partition, str) else None

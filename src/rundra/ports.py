@@ -109,6 +109,17 @@ class SchedulerNodeInventoryProvider(Protocol):
     def node_inventory(self) -> tuple[NodeCpuInfo, ...]: ...
 
 
+class PlacementCapacityUnknown(RuntimeError):
+    """A fixed, public reason why the requested allocation cannot be assessed."""
+
+
+@runtime_checkable
+class SchedulerPlacementProvider(Protocol):
+    def placement_inventory(
+        self, request: ResourceRequest
+    ) -> tuple[SchedulerPartition, ...]: ...
+
+
 class NodeInventoryUnavailable(RuntimeError):
     """The configured endpoint does not provide a usable inventory command."""
 

@@ -10,6 +10,7 @@ from pathlib import PurePath
 from rundra.adapters._remote_shell import serialize_remote_command
 from rundra.adapters.job_usage import pbs_job_usage
 from rundra.adapters.node_inventory import pbs_node_inventory
+from rundra.adapters.placement_capacity import pbs_placement_inventory
 from rundra.adapters.slurm import (
     render_slurm_bundle_manifest,
     render_slurm_compact_bundle_manifest,
@@ -25,6 +26,7 @@ from rundra.ports import (
     SchedulerArrayRequest,
     SchedulerGroup,
     SchedulerObservation,
+    SchedulerPartition,
     SchedulerReference,
     SchedulerSubmission,
     SchedulerSubmissionFailure,
@@ -168,6 +170,11 @@ class OpenPBSScheduler:
 
     def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
         return pbs_node_inventory(self._transport)
+
+    def placement_inventory(
+        self, request: ResourceRequest
+    ) -> tuple[SchedulerPartition, ...]:
+        return pbs_placement_inventory(self._transport, request, qstat=self._qstat)
 
     def job_usage(
         self, references: tuple[str, ...], *, live: bool
