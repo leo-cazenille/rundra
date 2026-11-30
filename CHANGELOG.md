@@ -4,18 +4,38 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
-- Run diagnostics explain preparation dependencies, queueing and stale status
-  observations. A failed monitor gives the last recorded state and a safe next
-  command without resubmitting or cancelling work.
-- Prepared plans label predicted image selection as unverified. Connected
-  doctor checks existing candidates without pulling and distinguishes target
-  login-host evidence from compute-node visibility.
-- `rundr usage CAMPAIGN_ID` and MCP `get_usage` report accounting by target.
-  `rundr export --include-usage` retains timed observations and their coverage
-  in the evidence archive. The default export does not query accounting.
+## [0.1.9] - 2026-11-30
+
+### Added
+
+- `rundr usage CAMPAIGN_ID` and MCP `get_usage` report resource usage by target
+  and show which measurements are available. Use `rundr export --include-usage`
+  to retain timestamped observations in the evidence archive. Exports still
+  skip accounting by default.
 - Automatic placement can use OpenPBS execution queues and eligible HTCondor
-  slots for single-node CPU requests. Unsupported policy or missing capacity
-  data gives a rejection reason. See [Run reliability](docs/run-reliability.md).
+  slots for single-node CPU requests. Targets with unsupported policy or
+  missing capacity data are skipped with a reason.
+
+### Changed
+
+- Run diagnostics explain preparation dependencies, queueing and stale status
+  observations. When monitoring stops, Rundra reports the last recorded state
+  and how to reattach to the existing Run.
+- Prepared plans label predicted image selection as unverified. Connected
+  doctor uses the same candidate order as preparation, checks existing images
+  without pulling, and distinguishes login-host checks from compute-node
+  visibility.
+
+### Agent action required
+
+- No configuration or Run store migration is required. After upgrading, check
+  `rundr version`, refresh managed instructions with
+  `rundr agent-guide --write AGENTS.md`, and rerun
+  `rundr doctor --agent codex --json`.
+- After a monitoring failure, check the existing ID with
+  `rundr status RUN_ID --diagnostics`. Reuse the same `--data-dir`; do not
+  resubmit a Run just because monitoring stopped. See
+  [Run reliability](docs/run-reliability.md).
 
 ## [0.1.8] - 2026-11-30
 
