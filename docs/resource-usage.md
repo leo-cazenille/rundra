@@ -9,8 +9,9 @@ rundr usage RUN_ID --preparation --json
 rundr usage RUN_ID --limit 20 --offset 20 --json
 ```
 
-Use the same `--data-dir` as submission. For a campaign, query each child
-Run ID. A compact worker allocation is reported once, even if it ran many
+Use the same `--data-dir` as submission. For per-target totals, pass a
+campaign ID; for individual samples, pass a child Run ID. A compact worker
+allocation is reported once, even if it ran many
 logical Tasks. MCP `get_usage` exposes the same
 [version-1 result](schemas/usage-success-v1.json) and options for the server's
 Run store.
@@ -30,8 +31,34 @@ PBS's native CPU percentage can exceed 100. Neither is a node load average.
 Metrics not reported by the backend are null. `not_recorded` can mean the
 job has not produced an accounting observation or that history has expired.
 `unavailable` means Rundra could not read the source. Use the observation
-timestamp and source when comparing samples. Rundra does not persist scheduler
-accounting locally, and the query does not bypass the site's accounting policy.
+timestamp and source when comparing samples. Ordinary monitoring does not
+persist scheduler accounting or bypass the site's accounting policy.
+
+### Campaign reports and retained accounting
+
+```bash
+rundr usage CAMPAIGN_ID --json
+rundr usage CAMPAIGN_ID --tasks --offset 0 --limit 10 --json
+rundr export CAMPAIGN_ID --include-usage --destination evidence.tar.gz
+```
+
+Campaign pages contain targets in name order. The default scope counts
+scientific scheduler jobs. `--preparation` counts preparation jobs;
+`--tasks` counts logical Tasks and requires task measurement at execution.
+These scopes overlap: do not add their CPU-hours together. For one seed's
+measurement, query its child Run with `--task TASK_ID`.
+
+Compare `measured` and `expected` before comparing targets. If a child
+record is unavailable and the job count is unknown, `expected` is null.
+`observed_cpu_hours` sums only samples that report CPU time; `cpu_samples`
+gives their count. Elapsed time has its own sample count. Memory peaks stay
+separate by measurement scope. See the [JSON example](schemas/campaign-usage-success-v1.json).
+
+Use `--include-usage` before the scheduler expires its history. This opt-in
+export reads accounting and any enabled Task measurements. It writes timed
+pages under `usage/RUN_ID/` and their per-target summary in
+`usage/summary.json` inside the checksummed archive. Missing samples remain
+missing. A normal export stays local and makes no accounting queries.
 
 ## Measure individual Tasks
 

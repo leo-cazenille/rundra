@@ -1456,6 +1456,11 @@ respective Runs. A campaign retry selects a child launch explicitly.
 
 ### Required Task outputs and execution diagnostics
 
+Run diagnostics may carry an explanation with the stage, evidence timestamp
+and its source, and one next command. A failed observation is not evidence of
+a failed Task. A submission or start timestamp must not be presented as a
+fresh scheduler observation. Ordinary status JSON stays compatible.
+
 Experiment schema v2 optionally declares `outputs.required`. Entries are
 literal Task-relative file paths with optional `{seed}` expansion. A
 successful execution command must leave each required regular file in that
@@ -2257,6 +2262,14 @@ stable source forms are `cli`, `project_profile:NAME`, `project`, `user`,
 operation payload.
 
 ### 22.5 Static multi-target campaigns
+
+Accounting is a read-only operation on the recorded children. Campaign usage
+pages targets, separates scientific jobs, preparation and measured Tasks, and
+reports the denominator and missing observations. An explicit accounting export
+keeps the raw pages alongside their summary. One-shot placement may consume
+request-specific OpenPBS or HTCondor capacity; account constraints that the
+adapter cannot assess do not count as usable capacity. None of these operations
+changes a saved assignment.
 
 A campaign is a durable coordination parent for several ordinary single-target
 Runs of one experiment. It is not a scheduler backend, composite target, or

@@ -706,9 +706,11 @@ rundr submit experiment.yaml --seeds 0:4999 --placement auto
 ```
 
 Restrict a one-off decision without editing YAML by repeating
-`--candidate-target TARGET`. Automatic placement currently requires the
-candidate scheduler to provide structured partition and CPU inventory; Slurm is
-the reference implementation. `plan` is normally offline, but an automatic
+`--candidate-target TARGET`. Slurm reports partition capacity. OpenPBS and
+HTCondor candidates must also show that the requested allocation fits an open
+queue or slot. A target with unknown eligibility is skipped. See
+[placement evidence](docs/run-reliability.md#what-placement-can-prove).
+`plan` is normally offline, but an automatic
 placement plan explicitly performs read-only connectivity and scheduler
 inventory queries. Plan JSON records the observation time, every accepted or
 rejected target and reason, utilization, idle CPUs, usable capacity, and the
