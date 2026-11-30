@@ -31,6 +31,7 @@ from rundra.domain.preparation import (
     source_recipe_identity,
 )
 from rundra.domain.storage import SlurmScratchPolicy
+from rundra.orchestration.image_selection import prebuilt_candidates
 from rundra.ports import StagedWorkspace, Transport
 from rundra.sync import with_default_sync_excludes
 
@@ -140,6 +141,7 @@ def probe_local_offline_preparation(
     target: Target,
     *,
     source_root: Path,
+    project_root: Path | None = None,
     cache_root: Path,
     image_search_paths: tuple[PurePath, ...] = (),
     definition_build: DefinitionBuildPolicy | None = None,
@@ -162,7 +164,7 @@ def probe_local_offline_preparation(
             plan,
             snapshot=snapshot,
             source_digest=source_digest,
-            project_root=source_root,
+            project_root=project_root or source_root,
             cache_root=cache_root,
             target=target,
             apptainer_executable=str(
@@ -239,7 +241,9 @@ def probe_remote_offline_preparation(
     assert type(image) is PreparationImage
     expected_digest = image.sha256
     if expected_digest is None:
-        candidates = tuple(path / str(image.name) for path in image_search_paths)
+        candidates = prebuilt_candidates(
+            image, cache_root=None, project_root=None, search_paths=image_search_paths
+        )
         unpinned_observations: list[str] = []
         for candidate in candidates:
             result = transport.run(_remote_image_digest_command(candidate))
@@ -262,13 +266,16 @@ def probe_remote_offline_preparation(
             "Unpinned prebuilt image requires an existing target candidate; "
             f"checked: {checked}",
         )
-    candidates = (
-        root / "images" / f"{expected_digest}.sif",
-        *(path / str(image.name) for path in image_search_paths),
+    candidates = prebuilt_candidates(
+        image, cache_root=root, project_root=None, search_paths=image_search_paths
     )
     observations: list[str] = []
     for candidate in candidates:
-        result = transport.run(_remote_image_digest_command(candidate))
+        result = transport.run(
+            _remote_image_digest_command(
+                candidate, cache_entry=candidate == candidates[0]
+            )
+        )
         fields = result.stdout.split(maxsplit=1)
         observed_digest = (
             fields[0]
@@ -473,7 +480,7 @@ def probe_remote_preparation_cache(
             != 0
         ):
             raise PreparationError(f"Target prepared output is not executable: {path}")
-    image_result = transport.run(_remote_image_digest_command(image))
+    image_result = transport.run(_remote_image_digest_command(image, cache_entry=True))
     image_fields = image_result.stdout.split(maxsplit=1)
     if (
         image_result.exit_code != 0
@@ -513,6 +520,93 @@ def _prebuilt_image(plan: PreparationPlan) -> PreparationImage:
     return image
 
 
+def inspect_prebuilt_selection(
+    image: PreparationImage,
+    *,
+    cache_root: PurePath,
+    project_root: PurePath | None,
+    search_paths: tuple[PurePath, ...],
+    transport: Transport | None,
+) -> tuple[str, str]:
+    """Read the selected host's existing files. Never stage, build or pull."""
+    candidates = prebuilt_candidates(
+        image,
+        cache_root=cache_root,
+        project_root=project_root,
+        search_paths=search_paths,
+    )
+    host = (
+        "client"
+        if transport is None
+        else "target login host (compute visibility unverified)"
+    )
+    observations: list[str] = []
+    for index, candidate in enumerate(candidates):
+        cache_entry = image.sha256 is not None and index == 0
+        try:
+            if transport is None:
+                path = Path(candidate)
+                if path.is_symlink() or not path.is_file():
+                    continue
+                digest = (
+                    image.sha256
+                    if cache_entry
+                    and image.sha256
+                    and _trusted_image_receipt(path, image.sha256)
+                    else _file_digest(path)
+                )
+            else:
+                result = transport.run(
+                    _remote_image_digest_command(candidate, cache_entry=cache_entry)
+                )
+                if result.exit_code == 1:
+                    continue
+                fields = result.stdout.split(maxsplit=1)
+                if result.exit_code or not fields or not _is_sha256(fields[0]):
+                    return (
+                        "fail",
+                        f"Could not verify {candidate} on {host}; registry need is unknown",
+                    )
+                digest = fields[0]
+        except (OSError, RuntimeError, ValueError):
+            return (
+                "fail",
+                f"Could not read {candidate} on {host}; registry need is unknown",
+            )
+        if image.sha256 is None:
+            return (
+                "warning",
+                f"Trust existing unpinned {candidate} on {host}; measured sha256:{digest}; no pull",
+            )
+        if digest == image.sha256:
+            return (
+                "pass",
+                f"Verified {candidate} on {host} against sha256:{digest}; no pull if still visible at execution",
+            )
+        mismatch = (
+            f"{candidate}: expected sha256:{image.sha256}, observed sha256:{digest}"
+        )
+        if cache_entry:
+            return "fail", f"Image cache mismatch on {host}: {mismatch}"
+        observations.append(mismatch)
+    checked = (
+        "; ".join(observations)
+        or ", ".join(str(path) for path in candidates)
+        or "(none configured)"
+    )
+    if observations:
+        return "fail", f"Image digest mismatch on {host}: {checked}"
+    if image.sha256 is None:
+        return (
+            "fail",
+            f"No existing unpinned image on {host}; cannot pull. Checked: {checked}",
+        )
+    return (
+        "warning",
+        f"No matching SIF on {host}; a pinned registry pull may be required. Checked: {checked}",
+    )
+
+
 def resolve_remote_unpinned_prebuilt(
     plan: PreparationPlan,
     transport: Transport,
@@ -526,8 +620,9 @@ def resolve_remote_unpinned_prebuilt(
     if image.sha256 is not None:
         return plan
     observations: list[str] = []
-    for root in image_search_paths:
-        candidate = root / str(image.name)
+    for candidate in prebuilt_candidates(
+        image, cache_root=None, project_root=None, search_paths=image_search_paths
+    ):
         result = transport.run(_remote_image_digest_command(candidate))
         fields = result.stdout.split(maxsplit=1)
         observed = fields[0] if fields and _is_sha256(fields[0]) else None
@@ -550,8 +645,20 @@ def resolve_remote_unpinned_prebuilt(
     )
 
 
-def _remote_image_digest_command(image: PurePath) -> Command:
+def _remote_image_digest_command(
+    image: PurePath, *, cache_entry: bool = False
+) -> Command:
     """Read a trusted cache receipt or measure a remote image once."""
+    if not cache_entry:
+        return Command(
+            (
+                "sh",
+                "-c",
+                'image=$1; test -f "$image" && test ! -L "$image" || exit 1; sha256sum -- "$image"',
+                "rundra-image-candidate",
+                str(image),
+            )
+        )
     return Command(
         (
             "sh",
@@ -800,16 +907,22 @@ def build_remote_preparation_command(
         "  fi",
         "else",
     ]
-    for search_root in spec.image_search_paths:
-        candidate = search_root / image_recipe.name
+    for candidate in prebuilt_candidates(
+        image_recipe,
+        cache_root=None,
+        project_root=None,
+        search_paths=spec.image_search_paths,
+    ):
         lines.extend(
             (
                 f"  candidate={shlex.quote(str(candidate))}",
-                '  if [ -f "$candidate" ] && [ ! -L "$candidate" ]; then',
+                '  if [ ! -f "$image" ] && [ -f "$candidate" ] && [ ! -L "$candidate" ]; then',
                 "    actual=$(sha256sum -- \"$candidate\" | cut -d' ' -f1)",
                 f'    if [ "$actual" = {shlex.quote(image_recipe.sha256)} ]; then',
                 '      image_tmp=$(mktemp "$cache/images/.candidate.XXXXXX")',
                 '      cp -- "$candidate" "$image_tmp"',
+                "      copied=$(sha256sum -- \"$image_tmp\" | cut -d' ' -f1)",
+                '      if [ "$copied" != "$expected_image_digest" ]; then rm -f -- "$image_tmp"; printf "candidate changed during copy: expected sha256:%s, observed sha256:%s\\n" "$expected_image_digest" "$copied" >&2; exit 65; fi',
                 '      chmod a-w -- "$image_tmp"',
                 '      mv -- "$image_tmp" "$image"',
                 "      publish_image_receipt",
@@ -819,12 +932,14 @@ def build_remote_preparation_command(
                     else "      image_action=cache_verified_candidate"
                 ),
                 "    else",
+                "      candidate_mismatch=true",
                 f'      printf \'candidate image digest mismatch: expected sha256:%s, observed sha256:%s at %s\\n\' {shlex.quote(image_recipe.sha256)} "$actual" "$candidate" >&2',
                 "    fi",
                 "  fi",
             )
         )
     lines.append('  if [ ! -f "$image" ]; then')
+    lines.append('  if [ "${candidate_mismatch:-false}" = true ]; then exit 65; fi')
     if plan.offline or "trust_unpinned_existing_image" in plan.possible_actions:
         unavailable = (
             "unpinned image candidate changed or became unavailable"
@@ -1597,11 +1712,14 @@ def _resolve_image(
     images = cache_root / "images"
     images.mkdir(parents=True, exist_ok=True)
     requested = str(recipe.name)
+    candidates = prebuilt_candidates(
+        recipe,
+        cache_root=cache_root,
+        project_root=project_root,
+        search_paths=tuple(path.expanduser().resolve() for path in image_search_paths),
+    )
     if recipe.sha256 is None:
-        unpinned_candidates = (
-            project_root / requested,
-            *(path.expanduser().resolve() / requested for path in image_search_paths),
-        )
+        unpinned_candidates = candidates
         for candidate in unpinned_candidates:
             if candidate.is_symlink() or not candidate.is_file():
                 continue
@@ -1628,11 +1746,6 @@ def _resolve_image(
             + ". Rundra will not pull an unpinned registry image"
         )
     cached = images / f"{recipe.sha256}.sif"
-    candidates = (
-        cached,
-        project_root / requested,
-        *(path.expanduser().resolve() / requested for path in image_search_paths),
-    )
     mismatches: list[str] = []
     for candidate in candidates:
         if candidate.is_symlink() or not candidate.is_file():
@@ -1662,6 +1775,8 @@ def _resolve_image(
         mismatches.append(
             f"{candidate}: expected sha256:{recipe.sha256}, observed sha256:{actual}"
         )
+        if candidate == cached:
+            raise PreparationError("Image cache digest mismatch; " + mismatches[-1])
     if mismatches:
         raise PreparationError("Image digest mismatch; " + "; ".join(mismatches))
     if plan.offline:

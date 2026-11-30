@@ -37,6 +37,7 @@ from rundra.domain.preparation import (
 from rundra.domain.states import ExecutionState
 from rundra.orchestration.models import PlanningError
 from rundra.orchestration.preparation import (
+    inspect_prebuilt_selection,
     probe_local_offline_preparation,
     probe_remote_offline_preparation,
     select_remote_preparation_location,
@@ -329,6 +330,59 @@ def doctor_operation(
                 checks.extend(inventory_checks)
             if (
                 preparation is not None
+                and isinstance(preparation.recipe.image, PreparationImage)
+                and not offline
+            ):
+                target_storage = targets_config.preparation.get(
+                    target_name, PreparationStorageConfig()
+                )
+                local_target = target.scheduler.kind == "local"
+                use_client = (
+                    local_target
+                    or select_remote_preparation_location(
+                        preparation, target_storage.definition_build
+                    )
+                    == "local"
+                )
+                if (connected or use_client) and experiment_source is not None:
+                    if use_client:
+                        root = (
+                            (target_storage.cache_root if local_target else None)
+                            or preparation_storage.cache_root
+                            or cache_root
+                            or Path.home() / ".cache/rundra"
+                        )
+                        roots = (
+                            (
+                                *target_storage.image_search_paths,
+                                *preparation_storage.image_search_paths,
+                            )
+                            if local_target
+                            else preparation_storage.image_search_paths
+                        )
+                    else:
+                        root = target_storage.cache_root or target.workspace / "cache"
+                        roots = target_storage.image_search_paths
+                    check_status, message = inspect_prebuilt_selection(
+                        preparation.recipe.image,
+                        cache_root=root,
+                        project_root=experiment_source.resolve().parent
+                        if use_client
+                        else None,
+                        search_paths=roots,
+                        transport=None if use_client else _transport(target),
+                    )
+                    checks.append(DoctorCheck("image_selection", check_status, message))
+                else:
+                    checks.append(
+                        DoctorCheck(
+                            "image_selection",
+                            "warning",
+                            "Target image selection is unverified; use doctor --connect",
+                        )
+                    )
+            if (
+                preparation is not None
                 and type(preparation.recipe.image) is PreparationImage
                 and preparation.recipe.image.sha256 is None
             ):
@@ -363,6 +417,7 @@ def doctor_operation(
                             experiment,
                             target,
                             source_root=source_root or experiment_source.parent,
+                            project_root=experiment_source.resolve().parent,
                             cache_root=local_cache.resolve(),
                             image_search_paths=preparation_storage.image_search_paths,
                             definition_build=preparation_storage.definition_build,

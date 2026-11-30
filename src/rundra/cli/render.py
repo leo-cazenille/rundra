@@ -63,6 +63,7 @@ from rundra.domain.preparation import (
 )
 from rundra.domain.records import RunRecord
 from rundra.domain.states import ExecutionState, RetrievalState
+from rundra.orchestration.image_selection import image_prediction
 from rundra.orchestration.models import ExecutionPlan, ExecutionUnit
 from rundra.persistence import receipt_document, record_to_dict
 from rundra.persistence.campaign_store import campaign_record_to_dict
@@ -1336,6 +1337,10 @@ def _human_bytes(size_bytes: int) -> str:
 
 
 def _preparation_document(plan: PreparationPlan) -> dict[str, Any]:
+    return {**_preparation_fields(plan), "image_selection": image_prediction(plan)}
+
+
+def _preparation_fields(plan: PreparationPlan) -> dict[str, Any]:
     recipe = plan.recipe
     build = recipe.build
     source = recipe.source
