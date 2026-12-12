@@ -25,7 +25,11 @@ from rundra.adapters import (
     SSHPurger,
     SSHTransport,
 )
-from rundra.cli.run_explanation import RunExplanation, explain_record
+from rundra.cli.run_explanation import (
+    RunExplanation,
+    explain_record,
+    last_scheduler_observation_at,
+)
 from rundra.config.errors import ConfigError
 from rundra.config.experiments import load_experiment
 from rundra.config.launch import (
@@ -347,6 +351,7 @@ class StatusValue:
     task_details_included: bool = True
     diagnostics: RunDiagnosticsValue | None = None
     explanation: RunExplanation | None = None
+    last_scheduler_observation_at: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -4434,6 +4439,7 @@ def _status_value(
         ),
         task_details_included=include_tasks,
         explanation=explain_record(record),
+        last_scheduler_observation_at=last_scheduler_observation_at(record),
     )
 
 

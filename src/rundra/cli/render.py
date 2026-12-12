@@ -53,6 +53,7 @@ from rundra.cli.operations import (
     WaitValue,
 )
 from rundra.cli.retry_operations import RetryValue
+from rundra.cli.run_explanation import last_scheduler_observation_at
 from rundra.cli.usage_operations import UsageValue, render_usage, usage_document
 from rundra.domain.models import Artifact, Command, ResourceRequest, Target, Task
 from rundra.domain.preparation import (
@@ -267,7 +268,7 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
     elif isinstance(value, CampaignAndRunListValue):
         if not isinstance(value.runs, ListRunsValue):
             raise TypeError("Combined list has invalid Run values")
-        document["runs"] = [_status_document(item) for item in value.runs.runs]
+        document["runs"] = [_listed_run_document(item) for item in value.runs.runs]
         document["campaigns"] = [
             campaign_record_to_dict(item) for item in value.campaigns.campaigns
         ]
@@ -472,7 +473,7 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
     elif isinstance(value, CancelValue):
         document["cancel"] = _status_document(value.status)
     elif isinstance(value, ListRunsValue):
-        runs = [_status_document(run) for run in value.runs]
+        runs = [_listed_run_document(run) for run in value.runs]
         if not value.include_tasks:
             for run in runs:
                 run.pop("task_details", None)
@@ -514,6 +515,9 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
             "artifacts": [_artifact_document(item) for item in value.artifacts],
         }
     elif isinstance(value, InspectValue):
+        document["last_scheduler_observation_at"] = last_scheduler_observation_at(
+            value.record
+        )
         if value.diagnostics is not None:
             document["diagnostics"] = _diagnostics_document(value.diagnostics)
         else:
@@ -1117,6 +1121,7 @@ def render_human(result: OperationResult[Any]) -> str:
             + "\n"
             + "\n".join(
                 f"  {run.run_id}: {run.state.value} ({run.experiment} on {run.target})"
+                f"; {_human_last_observation(run.last_scheduler_observation_at)}"
                 for run in value.runs
             )
         )
@@ -1140,12 +1145,14 @@ def render_human(result: OperationResult[Any]) -> str:
             f"Retrieval: {value.retrieval_state.value}"
         )
     if isinstance(value, InspectValue):
-        if value.diagnostics is not None:
-            return _human_diagnostics(value.diagnostics)
         record = value.record
+        observation = _human_last_observation(last_scheduler_observation_at(record))
+        if value.diagnostics is not None:
+            return f"{_human_diagnostics(value.diagnostics)}\n{observation}"
         rendered = (
             f"Run: {record.run.id}\nExperiment: {record.run.experiment_name}\n"
             f"State: {record.run.state.value}\n"
+            f"{observation}\n"
             f"Retrieval: {record.run.retrieval_state.value}\n"
             f"Artifacts: {len(record.artifacts)}"
         )
@@ -1950,6 +1957,16 @@ def _run_value_document(value: RunValue) -> dict[str, Any]:
         "scheduler": record.run.target.scheduler.kind,
         "artifacts": [_artifact_document(item) for item in record.artifacts],
     }
+
+
+def _human_last_observation(timestamp: str | None) -> str:
+    return f"Last scheduler observation: {timestamp or 'unknown'}"
+
+
+def _listed_run_document(value: StatusValue) -> dict[str, Any]:
+    document = _status_document(value)
+    document["last_scheduler_observation_at"] = value.last_scheduler_observation_at
+    return document
 
 
 def _status_document(value: StatusValue) -> dict[str, Any]:

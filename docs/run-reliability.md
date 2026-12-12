@@ -18,6 +18,13 @@ start. If a status query loses its connection, the error instead carries
 command. Reattach to the same Run ID after connectivity returns. Do not
 submit a replacement based on a failed observation.
 
+Use `rundr list` or `rundr inspect RUN_ID` to see the last recorded
+scheduler observation when the scheduler is unreachable. These commands do
+not refresh the scheduler state. An old `RUNNING` observation does not say
+whether the Run is still active, and `unknown` means no observation time
+was stored. Usage measurements and output files alone do not establish the
+Run's terminal outcome.
+
 ### What an image check proves
 
 For a prepared experiment, inspect `plan.preparation.image_selection` in

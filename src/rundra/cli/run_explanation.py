@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 from rundra.domain.records import LAST_SCHEDULER_OBSERVATION_AT, RunRecord
 from rundra.domain.states import ExecutionState
@@ -31,12 +32,24 @@ class RunExplanation:
         )
 
 
+def last_scheduler_observation_at(record: RunRecord) -> str | None:
+    """Return only a recorded, timezone-aware scheduler observation time."""
+    value = record.scheduler_metadata.get(LAST_SCHEDULER_OBSERVATION_AT)
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp.isoformat() if timestamp.utcoffset() is not None else None
+
+
 def explain_record(record: RunRecord) -> RunExplanation:
     run = record.run
-    updated = record.scheduler_metadata.get(LAST_SCHEDULER_OBSERVATION_AT)
+    updated = last_scheduler_observation_at(record)
     if record.completed_at is not None:
         at, source = record.completed_at.isoformat(), "completion"
-    elif isinstance(updated, str):
+    elif updated is not None:
         at, source = updated, "scheduler observation"
     elif record.started_at is not None:
         at, source = record.started_at.isoformat(), "start"

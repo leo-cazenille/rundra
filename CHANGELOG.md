@@ -4,6 +4,10 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- `list` and `inspect` show when Rundra last observed the saved scheduler
+  state, or `unknown` when no timestamp was recorded. Neither command
+  refreshes scheduler state.
+
 ## [0.1.9] - 2026-11-30
 
 ### Added

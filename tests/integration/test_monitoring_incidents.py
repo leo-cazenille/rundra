@@ -41,6 +41,8 @@ def _saved_run(tmp_path: Path, state: str):
 
 def test_await_outage_keeps_last_observation_and_recovers_same_run(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     record = _saved_run(tmp_path, "RUNNING")
     reference = SchedulerReference("27")
@@ -78,6 +80,30 @@ def test_await_outage_keeps_last_observation_and_recovers_same_run(
     assert stopped.error.details["last_confirmed_state"] == "RUNNING"
     assert stopped.error.details["evidence_source"] == "scheduler observation"
     assert "Do not resubmit" in stopped.error.message
+
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("reading cached Run state queried the scheduler")
+
+    monkeypatch.setattr(SlurmScheduler, "query", unexpected_query)
+    store = JsonRunStore(tmp_path)
+    cached = store.load(record.run.id)
+    observed_at = stopped.error.details["evidence_at"]
+    store_args = ["--data-dir", str(tmp_path)]
+    list_args = ["list", *store_args]
+    inspect_args = ["inspect", str(record.run.id), *store_args]
+    main([*list_args, "--json"])
+    listed = json.loads(capsys.readouterr().out)["runs"][0]
+    assert listed["state"] == "RUNNING"
+    assert listed["last_scheduler_observation_at"] == observed_at
+    for mode in ([], ["--summary"]):
+        main([*inspect_args, *mode, "--json"])
+        inspected = json.loads(capsys.readouterr().out)
+        assert inspected["last_scheduler_observation_at"] == observed_at
+    for args in (list_args, inspect_args):
+        main(args)
+        assert f"Last scheduler observation: {observed_at}" in capsys.readouterr().out
+    assert store.load(record.run.id) == cached
+
     resumed = observe()
     assert (
         resumed.value is not None

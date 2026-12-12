@@ -13,6 +13,7 @@
   "runs": [
     {
       "experiment": "minimal",
+      "last_scheduler_observation_at": null,
       "native_state": "EXITED",
       "retrieval_state": "SUCCEEDED",
       "run_id": "run_0123456789abcdef0123456789abcdef",

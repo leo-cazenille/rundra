@@ -18,7 +18,7 @@ from rundra.cli.operations import (
     StatusValue,
     TaskStatusValue,
 )
-from rundra.cli.render import result_document
+from rundra.cli.render import render_human, result_document
 from rundra.domain.models import ArtifactKind
 from rundra.domain.states import ExecutionState, RetrievalState
 from rundra.persistence import record_from_dict
@@ -184,16 +184,16 @@ def test_lifecycle_json_matches_checked_contract(
 
 
 def test_inspect_embeds_the_checked_run_record_contract() -> None:
-    document = result_document(
-        OperationResult.success("inspect", InspectValue(_RECORD))
-    )
+    result = OperationResult.success("inspect", InspectValue(_RECORD))
 
-    assert document == {
+    assert result_document(result) == {
         "format_version": 1,
+        "last_scheduler_observation_at": None,
         "ok": True,
         "operation": "inspect",
         "record": _RECORD_DOCUMENT,
     }
+    assert "Last scheduler observation: unknown" in render_human(result)
 
 
 def test_summary_documents_omit_unbounded_detail() -> None:

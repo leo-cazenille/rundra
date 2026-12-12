@@ -42,6 +42,12 @@ scientific Task. For large Runs, use `status --summary --json` and
 `inspect --summary --json`, then page individual records with `tasks` and
 `artifacts`.
 
+`list` and `inspect` show saved state and the last recorded scheduler
+observation. They do not refresh it. The JSON field
+`last_scheduler_observation_at` is a timezone-aware timestamp or `null`
+when no observation time was saved; human output shows `unknown` in that
+case. Use `status` for a fresh scheduler query.
+
 For command examples, retained-input requirements, and archive contents, see
 [Retry failed Tasks and export recorded evidence](retry-and-export.md).
 

@@ -37,7 +37,7 @@ operation-specific versions.
 | `await` | composed and contract-tested | bounded aggregate state for one or several Runs |
 | `tasks` | composed and contract-tested | bounded v4 Task-state page |
 | `artifacts` | composed and contract-tested | bounded persisted-artifact page |
-| `list` | [`list-success-v1.json`](list-success-v1.json) | ordered `runs` summaries |
+| `list` | [`list-success-v2.json`](list-success-v2.json) | ordered `runs` summaries |
 | `logs` | [`logs-success-v1.json`](logs-success-v1.json) | one Task's stdout/stderr and paths |
 | `fetch` | [`fetch-success-v1.json`](fetch-success-v1.json) | destination, selected Tasks, artifacts |
 | `cancel` | [`cancel-success-v1.json`](cancel-success-v1.json) | reconciled cancellation status |
@@ -51,6 +51,12 @@ operation-specific versions.
 | previous persisted state | [`run-record-v5.json`](run-record-v5.json) | canonical Run kind and retrieval destination |
 | previous persisted state | [`run-record-v6.json`](run-record-v6.json) | typed fetch mode and verified preparation identity |
 | current routed persisted state | composed and contract-tested | RunRecord v7 with target-owned Slurm routing identity |
+
+Each Run in `list` v2 and the top-level `inspect` response report
+`last_scheduler_observation_at`. This is a timezone-aware ISO 8601 timestamp,
+or `null` if no observation time was recorded. It applies to the saved state
+and does not imply a live query. Full `inspect` still embeds an unchanged
+RunRecord.
 
 Plan envelope version 10 adds a top-level `source_snapshot` preview. For a
 working-tree source it reports the source root, included file count and logical

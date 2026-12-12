@@ -1461,6 +1461,11 @@ and its source, and one next command. A failed observation is not evidence of
 a failed Task. A submission or start timestamp must not be presented as a
 fresh scheduler observation. Ordinary status JSON stays compatible.
 
+Run rows in `list` and the `inspect` envelope expose the saved
+`last_scheduler_observation_at` as a timezone-aware timestamp or `null`.
+These commands do not query the scheduler or infer terminal state from
+artifacts. The RunRecord shape is unchanged.
+
 Experiment schema v2 optionally declares `outputs.required`. Entries are
 literal Task-relative file paths with optional `{seed}` expansion. A
 successful execution command must leave each required regular file in that
