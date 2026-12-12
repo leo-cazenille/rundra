@@ -11,7 +11,7 @@ from pathlib import PurePath
 
 from rundra.adapters._remote_shell import serialize_remote_command
 from rundra.adapters.job_usage import slurm_job_usage
-from rundra.adapters.node_inventory import slurm_node_inventory
+from rundra.adapters.node_inventory import _slurm_gpu_inventory, slurm_node_inventory
 from rundra.domain.mappings import ArrayTaskMapping
 from rundra.domain.models import Command, NativeValue, ResourceRequest
 from rundra.domain.node_inventory import NodeCpuInfo
@@ -23,6 +23,7 @@ from rundra.ports import (
     CommandResult,
     CompactSchedulerArrayRequest,
     CompactSchedulerSubmission,
+    PartitionResourceGroup,
     SchedulerArrayRequest,
     SchedulerGroup,
     SchedulerObservation,
@@ -346,6 +347,7 @@ class SlurmScheduler:
         if result.exit_code != 0:
             raise SlurmQueryError("Slurm partition inventory failed")
         partitions: dict[str, SchedulerPartition] = {}
+        groups: dict[str, dict[str, int]] = {}
         for line in result.stdout.splitlines():
             fields = line.strip().split("|", 5)
             if len(fields) != 6:
@@ -375,6 +377,8 @@ class SlurmScheduler:
                 other,
                 total,
             )
+            group = groups.setdefault(name, {})
+            group[item.gres] = group.get(item.gres, 0) + node_count
             previous = partitions.get(name)
             if (
                 previous is not None
@@ -399,7 +403,18 @@ class SlurmScheduler:
                     (previous.cpu_other or 0) + (item.cpu_other or 0),
                     (previous.cpu_total or 0) + (item.cpu_total or 0),
                 )
-        return tuple(partitions[name] for name in sorted(partitions))
+        return tuple(
+            replace(
+                partitions[name],
+                gres_groups=tuple(
+                    PartitionResourceGroup(
+                        gres, count, _slurm_gpu_inventory({"Gres": gres})
+                    )
+                    for gres, count in sorted(groups[name].items())
+                ),
+            )
+            for name in sorted(partitions)
+        )
 
     def submit(self, group: SchedulerGroup) -> SchedulerSubmission:
         """Submit one generated script and retain opaque Slurm identity."""

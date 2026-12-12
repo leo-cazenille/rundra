@@ -142,7 +142,9 @@ def test_slurm_inventory_parses_duration_partitions_without_submission() -> None
                     "cpu-short*|01:00:00|up|(null)|2|4/12/0/16\n"
                     "cpu-short*|01:00:00|up|(null)|1|4/4/0/8\n"
                     "cpu-day|1-00:00:00|up|(null)|4|8/24/0/32\n"
-                    "gpu-short|01:00:00|down|gpu:a6000:4|1|8/0/0/8\n",
+                    "gpu-short|01:00:00|down|gpu:a6000:4|1|8/0/0/8\n"
+                    "gpu-short|01:00:00|down|gpu:v100:2|2|0/16/0/16\n"
+                    "gpu-short|01:00:00|down|gpu:a6000:4|1|0/0/8/8\n",
                     "",
                     now,
                     now,
@@ -162,6 +164,14 @@ def test_slurm_inventory_parses_duration_partitions_without_submission() -> None
     assert inventory[1].cpu_total == 24
     assert inventory[1].utilization_percent == 33
     assert inventory[2].availability == "down"
+    assert inventory[2].gres == "gpu:a6000:4"
+    assert inventory[2].node_count == 4
+    assert [(group.gres, group.node_count) for group in inventory[2].gres_groups] == [
+        ("gpu:a6000:4", 2),
+        ("gpu:v100:2", 2),
+    ]
+    assert inventory[2].gres_groups[1].gpus is not None
+    assert inventory[2].gres_groups[1].gpus.models[0].model == "v100"
     assert transport.run_calls == [command]
 
 

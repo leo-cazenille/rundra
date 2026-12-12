@@ -21,11 +21,20 @@ from rundra.domain.models import (
     Target,
     TaskId,
 )
-from rundra.domain.node_inventory import NodeCpuInfo
+from rundra.domain.node_inventory import NodeCpuInfo, NodeGpuInventory
 from rundra.domain.scaling import TaskSpace
 from rundra.domain.states import ExecutionState
 from rundra.domain.storage import SlurmScratchPolicy
 from rundra.domain.usage import ResourceUsage
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionResourceGroup:
+    """Nodes that advertise the same per-node generic resources."""
+
+    gres: str
+    node_count: int
+    gpus: NodeGpuInventory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +52,7 @@ class SchedulerPartition:
     cpu_idle: int | None = None
     cpu_other: int | None = None
     cpu_total: int | None = None
+    gres_groups: tuple[PartitionResourceGroup, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.name) is not str or not self.name.strip():
