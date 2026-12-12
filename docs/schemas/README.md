@@ -70,7 +70,10 @@ The [v30 CLI surface](cli-surface-v30.json) adds `retry` and `export`.
 The [v31 CLI surface](cli-surface-v31.json) adds `nodes`. Both that command
 and MCP `list_nodes` return the [node inventory v1](nodes-success-v1.json)
 document. Its `nodes` object contains the observation time and a page of
-node rows. Unknown CPU counts are null.
+node rows. The additive RAM fields use bytes and separate configured,
+scheduler-allocated, and OS-free memory. GPU inventory is an object containing
+`total`, `allocated`, and `models` with per-model counts. Unknown values are
+`null`; zero is a known zero. See [Node inventory](../node-inventory.md).
 
 The [v32 CLI surface](cli-surface-v32.json) adds `usage`. The command and
 MCP `get_usage` both return [usage v1](usage-success-v1.json). It separates

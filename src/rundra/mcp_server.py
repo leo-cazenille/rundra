@@ -359,7 +359,7 @@ def build_server(
         limit: int = DEFAULT_NODE_PAGE_SIZE,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Query one configured target for read-only per-node CPU capacity."""
+        """Query read-only per-node CPU, RAM, and GPU inventory for a target."""
         return document(
             nodes_operation(
                 settings.targets_file, target, node=node, limit=limit, offset=offset

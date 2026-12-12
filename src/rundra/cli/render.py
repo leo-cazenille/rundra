@@ -56,6 +56,7 @@ from rundra.cli.retry_operations import RetryValue
 from rundra.cli.run_explanation import last_scheduler_observation_at
 from rundra.cli.usage_operations import UsageValue, render_usage, usage_document
 from rundra.domain.models import Artifact, Command, ResourceRequest, Target, Task
+from rundra.domain.node_inventory import NodeGpuInventory
 from rundra.domain.preparation import (
     PreparationImage,
     PreparationImageDefinition,
@@ -323,6 +324,25 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                     "cpu_idle": item.cpu_idle,
                     "logical_threads": item.logical_threads,
                     "local_affinity_cpus": item.local_affinity_cpus,
+                    "memory_total_bytes": item.memory_total_bytes,
+                    "memory_allocated_bytes": item.memory_allocated_bytes,
+                    "memory_free_bytes": item.memory_free_bytes,
+                    "gpus": (
+                        None
+                        if item.gpus is None
+                        else {
+                            "total": item.gpus.total,
+                            "allocated": item.gpus.allocated,
+                            "models": [
+                                {
+                                    "model": model.model,
+                                    "total": model.total,
+                                    "allocated": model.allocated,
+                                }
+                                for model in item.gpus.models
+                            ],
+                        }
+                    ),
                 }
                 for item in value.items
             ],
@@ -944,13 +964,17 @@ def render_human(result: OperationResult[Any]) -> str:
             line = f"  {node_row.name} ({node_row.kind}, {node_row.availability})"
             if node_row.host is not None and node_row.host != node_row.name:
                 line += f" host={node_row.host}"
+            cpu = " ".join(
+                f"{key}={count if count is not None else 'unknown'}"
+                for key, count in cpu_counts
+            )
+            ram = (
+                f"total={_human_node_memory(node_row.memory_total_bytes)} "
+                f"allocated={_human_node_memory(node_row.memory_allocated_bytes)} "
+                f"os_free={_human_node_memory(node_row.memory_free_bytes)}"
+            )
             lines.append(
-                line
-                + ": "
-                + " ".join(
-                    f"{key}={count if count is not None else 'unknown'}"
-                    for key, count in cpu_counts
-                )
+                f"{line}: {cpu}; RAM {ram}; GPUs {_human_node_gpus(node_row.gpus)}"
             )
         if value.next_offset is not None:
             lines.append(f"Next page: --offset {value.next_offset}")
@@ -1957,6 +1981,30 @@ def _run_value_document(value: RunValue) -> dict[str, Any]:
         "scheduler": record.run.target.scheduler.kind,
         "artifacts": [_artifact_document(item) for item in record.artifacts],
     }
+
+
+def _human_node_memory(size_bytes: int | None) -> str:
+    if size_bytes is None:
+        return "unknown"
+    if size_bytes >= 1 << 30:
+        return f"{size_bytes / (1 << 30):.1f} GiB"
+    return f"{size_bytes / (1 << 20):.1f} MiB"
+
+
+def _human_node_gpus(gpus: NodeGpuInventory | None) -> str:
+    if gpus is None:
+        return "unknown"
+    if not gpus.total:
+        return "none"
+    allocated = "unknown" if gpus.allocated is None else str(gpus.allocated)
+    if len(gpus.models) == 1:
+        label = gpus.models[0].model
+        hardware = f"{gpus.total} x {label}" if label is not None else str(gpus.total)
+    else:
+        hardware = ", ".join(
+            f"{item.total} x {item.model or 'untyped'}" for item in gpus.models
+        )
+    return f"{hardware} (allocated={allocated})"
 
 
 def _human_last_observation(timestamp: str | None) -> str:

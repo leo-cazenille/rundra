@@ -13,9 +13,9 @@ import rundra.cli.node_operations as node_operations
 import rundra.mcp_server as mcp
 from rundra.adapters import node_inventory
 from rundra.cli.main import main
-from rundra.cli.render import result_document
+from rundra.cli.render import render_human, result_document
 from rundra.config.targets import builtin_targets_source
-from rundra.domain.node_inventory import NodeCpuInfo
+from rundra.domain.node_inventory import NodeCpuInfo, NodeGpuGroup, NodeGpuInventory
 from rundra.ports import NodeInventoryQueryError, NodeInventoryUnavailable
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +34,11 @@ def test_nodes_cli_and_mcp_share_the_versioned_document(
     monkeypatch.setattr(node_inventory.os, "cpu_count", lambda: 16)
     monkeypatch.setattr(
         node_inventory.os, "sched_getaffinity", lambda _: {0, 1, 4, 5}, raising=False
+    )
+    monkeypatch.setattr(
+        node_inventory,
+        "_local_memory_bytes",
+        lambda name: 32 << 30 if name == "SC_PHYS_PAGES" else 8 << 30,
     )
     source = builtin_targets_source()
     assert (
@@ -62,7 +67,16 @@ def test_nodes_pages_before_rendering_and_checks_exact_matches(
     class Inventory:
         def node_inventory(self) -> tuple[NodeCpuInfo, ...]:
             return (
-                NodeCpuInfo("node-b", "node", None, "unavailable", cpu_idle=0),
+                NodeCpuInfo(
+                    "node-b",
+                    "node",
+                    None,
+                    "unavailable",
+                    cpu_idle=0,
+                    memory_total_bytes=128 << 30,
+                    memory_allocated_bytes=16 << 30,
+                    gpus=NodeGpuInventory((NodeGpuGroup("a6000", 2, 1),), 1),
+                ),
                 NodeCpuInfo("node-a", "node", None, "unknown"),
             )
 
@@ -79,11 +93,20 @@ def test_nodes_pages_before_rendering_and_checks_exact_matches(
     assert second["nodes"]["next_offset"] is None
     assert second["nodes"]["items"][0]["name"] == "node-b"
     assert second["nodes"]["items"][0]["cpu_idle"] == 0
-    match = result_document(
-        node_operations.nodes_operation(source, "local", node="node-b")
-    )
+    matched = node_operations.nodes_operation(source, "local", node="node-b")
+    match = result_document(matched)
     assert match["nodes"]["total"] == 1
-    assert match["nodes"]["items"][0]["name"] == "node-b"
+    item = match["nodes"]["items"][0]
+    assert item["name"] == "node-b"
+    assert item["memory_total_bytes"] == 128 << 30
+    assert item["memory_allocated_bytes"] == 16 << 30
+    assert item["gpus"] == {
+        "total": 2,
+        "allocated": 1,
+        "models": [{"model": "a6000", "total": 2, "allocated": 1}],
+    }
+    assert "RAM total=128.0 GiB" in render_human(matched)
+    assert "GPUs 2 x a6000 (allocated=1)" in render_human(matched)
     missing = result_document(
         node_operations.nodes_operation(source, "local", node="node")
     )

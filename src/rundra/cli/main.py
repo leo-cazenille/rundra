@@ -186,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     targets.add_argument("--targets-file", type=Path, default=_default_targets_file())
     _add_json_option(targets)
 
-    nodes = subparsers.add_parser("nodes", help="query CPU capacity by node")
+    nodes = subparsers.add_parser("nodes", help="query CPU, RAM, and GPUs by node")
     nodes.add_argument("--target", required=True, help="configured target to contact")
     nodes.add_argument("--targets-file", type=Path, default=_default_targets_file())
     nodes.add_argument("--node", help="exact inventory name")

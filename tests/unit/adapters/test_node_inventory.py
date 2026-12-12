@@ -72,12 +72,52 @@ def test_slurm_capacity_and_topology_are_independent() -> None:
     assert specialized.cpu_idle is None
     assert unknown.cpu_idle is None
     assert [call.argv for call in transport.calls] == [
-        ("/opt/slurm/bin/scontrol", "--oneliner", "show", "nodes")
+        ("/opt/slurm/bin/scontrol", "--details", "--oneliner", "show", "nodes")
     ]
 
 
+def test_slurm_reports_gpu_models_and_separates_ram_measurements() -> None:
+    transport = _InventoryTransport(
+        "NodeName=mixed State=MIXED RealMemory=262144 AllocMem=65536 FreeMem=196000 "
+        "Gres=gpu:a6000:2(S:0,1),gpu:v100:4(S:1),shard:8 "
+        "GresUsed=gpu:a6000:1(IDX:0),gpu:v100:2(IDX:2,3),shard:4(0/4,4/4)\n"
+        "NodeName=untyped State=ALLOCATED Gres=gpu:4 AllocTRES=cpu=8,gres/gpu=2\n"
+        "NodeName=aggregate State=MIXED Gres=gpu:a6000:2,gpu:v100:2 "
+        "AllocTRES=cpu=8,gres/gpu=2,gres/gpu:a6000=1\n"
+        "NodeName=idle State=IDLE Gres=gpu:a6000:2 GresUsed=gpu:a6000:0(IDX:N/A)\n"
+        "NodeName=cpu State=IDLE Gres=(null)\n"
+        "NodeName=unknown State=DOWN Gres=gpu:v100:2 FreeMem=18446744073709551614\n"
+        "NodeName=malformed State=IDLE Gres=gpu:broken RealMemory=N/A\n"
+    )
+    mixed, untyped, aggregate, idle, cpu, unknown, malformed = SlurmScheduler(
+        transport
+    ).node_inventory()
+    mib = 1 << 20
+    assert (mixed.memory_total_bytes, mixed.memory_allocated_bytes) == (
+        262144 * mib,
+        65536 * mib,
+    )
+    assert mixed.memory_free_bytes == 196000 * mib
+    assert mixed.gpus is not None
+    assert (mixed.gpus.total, mixed.gpus.allocated) == (6, 3)
+    assert [(item.model, item.total, item.allocated) for item in mixed.gpus.models] == [
+        ("a6000", 2, 1),
+        ("v100", 4, 2),
+    ]
+    assert untyped.gpus is not None
+    assert untyped.gpus.allocated == untyped.gpus.models[0].allocated == 2
+    assert untyped.gpus.models[0].model is None
+    assert aggregate.gpus is not None and aggregate.gpus.allocated == 2
+    assert [item.allocated for item in aggregate.gpus.models] == [1, None]
+    assert idle.gpus is not None and idle.gpus.allocated == 0
+    assert cpu.gpus is not None and cpu.gpus.total == 0
+    assert unknown.gpus is not None and unknown.gpus.allocated is None
+    assert unknown.memory_free_bytes is None
+    assert malformed.gpus is None and malformed.memory_total_bytes is None
+
+
 def test_pbs_preserves_vnodes_and_unknown_counts() -> None:
-    available = {"host": "physical-host", "ncpus": "8"}
+    available = {"host": "physical-host", "ncpus": "8", "mem": "16gb", "ngpus": 2}
     transport = _InventoryTransport(
         json.dumps(
             {
@@ -85,7 +125,7 @@ def test_pbs_preserves_vnodes_and_unknown_counts() -> None:
                     "host[0]": {
                         "state": "free",
                         "resources_available": available,
-                        "resources_assigned": {"ncpus": 2},
+                        "resources_assigned": {"ncpus": 2, "mem": "4096mb", "ngpus": 1},
                     },
                     "host[1]": {
                         "state": "offline, stale",
@@ -106,6 +146,12 @@ def test_pbs_preserves_vnodes_and_unknown_counts() -> None:
     assert (second.cpu_allocated, second.cpu_idle) == (None, 0)
     assert third.cpu_idle is None
     assert first.logical_threads is None
+    assert first.memory_total_bytes == 16 << 30
+    assert first.memory_allocated_bytes == 4 << 30
+    assert first.memory_free_bytes is None
+    assert first.gpus is not None and first.gpus.allocated == 1
+    assert first.gpus.models[0].model is None
+    assert third.gpus is not None and third.gpus.allocated is None
     assert [call.argv for call in transport.calls] == [
         ("pbsnodes", "-av", "-F", "json")
     ]
@@ -126,13 +172,28 @@ def test_htcondor_never_counts_dynamic_children_twice() -> None:
     transport = _InventoryTransport(
         json.dumps(
             [
-                _slot("static", "slot1", 2),
-                _slot("static", "slot2", 2, State="Claimed", Activity="Idle"),
-                _slot("static", "slot3", 2, Draining=True),
+                _slot("static", "slot1", 2, Memory=4096),
                 _slot(
-                    "partitioned", "slot1", 4, PartitionableSlot=True, TotalSlotCpus=8
+                    "static", "slot2", 2, State="Claimed", Activity="Idle", Memory=2048
                 ),
-                _slot("partitioned", "slot1_1", 4, DynamicSlot=True, State="Claimed"),
+                _slot("static", "slot3", 2, Draining=True, Memory=1024),
+                _slot(
+                    "partitioned",
+                    "slot1",
+                    4,
+                    PartitionableSlot=True,
+                    TotalSlotCpus=8,
+                    Memory=8192,
+                    TotalSlotMemory=16384,
+                ),
+                _slot(
+                    "partitioned",
+                    "slot1_1",
+                    4,
+                    DynamicSlot=True,
+                    State="Claimed",
+                    Memory=8192,
+                ),
                 _slot("overlap", "slot1", 3, PartitionableSlot=True, TotalSlotCpus=8),
                 _slot("overlap", "slot2", 3, PartitionableSlot=True, TotalSlotCpus=8),
                 _slot("parent-missing", "slot1_1", 4, DynamicSlot=True),
@@ -149,9 +210,19 @@ def test_htcondor_never_counts_dynamic_children_twice() -> None:
         4,
     )
     assert partitioned.logical_threads is None
+    assert (static.memory_total_bytes, static.memory_allocated_bytes) == (
+        7 << 30,
+        2 << 30,
+    )
+    assert (partitioned.memory_total_bytes, partitioned.memory_allocated_bytes) == (
+        16 << 30,
+        8 << 30,
+    )
+    assert partitioned.gpus is None
     for item in (overlap, parent_missing):
         assert item.availability == "unknown"
         assert (item.cpu_total, item.cpu_allocated, item.cpu_idle) == (None, None, None)
+        assert item.memory_total_bytes is None
     assert len(transport.calls) == 1
     assert transport.calls[0].argv[:3] == ("condor_status", "-json", "-attributes")
 

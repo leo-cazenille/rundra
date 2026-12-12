@@ -438,9 +438,9 @@ validation. `--scheduler-probe` remains a separate, explicitly resource-
 consuming check.
 
 Use `rundr nodes --target NAME [--node NODE] [--json]` for a
-[read-only node CPU snapshot](node-inventory.md) on Slurm, OpenPBS, HTCondor,
-or local. It reports scheduler CPU counts and logical threads separately, with
-pagination via `--limit` and `--offset`.
+[read-only node resource snapshot](node-inventory.md) on Slurm, OpenPBS,
+HTCondor, or local. It reports scheduler CPU counts, logical threads, RAM, and
+GPU inventory when available, with pagination via `--limit` and `--offset`.
 
 `rundr usage RUN_ID` reads job accounting. `--preparation` selects the
 preparation job, and `--tasks` or `--task TASK_ID` reads measurements from

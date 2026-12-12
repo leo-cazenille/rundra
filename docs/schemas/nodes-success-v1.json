@@ -20,7 +20,11 @@
         "cpu_allocated": null,
         "cpu_idle": null,
         "logical_threads": 16,
-        "local_affinity_cpus": 4
+        "local_affinity_cpus": 4,
+        "memory_total_bytes": 34359738368,
+        "memory_allocated_bytes": null,
+        "memory_free_bytes": 8589934592,
+        "gpus": null
       }
     ]
   }

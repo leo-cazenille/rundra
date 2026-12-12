@@ -8,7 +8,12 @@ from collections.abc import Mapping
 from math import prod
 
 from rundra.domain.models import Command
-from rundra.domain.node_inventory import NodeAvailability, NodeCpuInfo
+from rundra.domain.node_inventory import (
+    NodeAvailability,
+    NodeCpuInfo,
+    NodeGpuGroup,
+    NodeGpuInventory,
+)
 from rundra.ports import NodeInventoryQueryError, NodeInventoryUnavailable, Transport
 
 _SLURM_AVAILABLE = frozenset({"IDLE", "MIXED", "ALLOCATED", "CLOUD", "DYNAMIC_NORM"})
@@ -49,8 +54,11 @@ _CONDOR_CLAIMED = frozenset({"claimed", "matched", "preempting"})
 _CONDOR_UNAVAILABLE = frozenset({"backfill", "delete", "drained", "owner", "shutdown"})
 _CONDOR_ATTRIBUTES = (
     "Name,Machine,MyAddress,SlotType,PartitionableSlot,DynamicSlot,BackfillSlot,"
-    "BrokenSlotCpus,State,Activity,Draining,Cpus,TotalSlotCpus"
+    "BrokenSlotCpus,BrokenSlotMemory,State,Activity,Draining,Cpus,TotalSlotCpus,"
+    "Memory,TotalSlotMemory"
 )
+_MIB = 1 << 20
+_GPU_GRES = re.compile(r"gpu(?::([a-zA-Z0-9_.-]+))?:([0-9]{1,20})(?:\([^()]*\))*")
 
 
 def _read(transport: Transport, argv: tuple[str, ...]) -> str:
@@ -136,6 +144,86 @@ def _idle(
     return None
 
 
+def _local_memory_bytes(pages_name: str) -> int | None:
+    try:
+        pages = os.sysconf(pages_name)
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+    return pages * page_size if pages >= 0 and page_size > 0 else None
+
+
+def _mib_bytes(value: object) -> int | None:
+    count = _count(value)
+    if count is None or count >= (1 << 64) - 2:
+        return None
+    return count * _MIB
+
+
+def _slurm_gpu_counts(gres: str | None) -> dict[str | None, int] | None:
+    if gres is None:
+        return None
+    if gres in {"", "(null)"}:
+        return {}
+    counts: dict[str | None, int] = {}
+    # Socket and allocated device index lists can themselves contain commas.
+    for token in re.split(r",(?=[^()]*(?:\(|$))", gres):
+        if re.match(r"gpu(?=$|[:(])", token) is None:
+            continue
+        match = _GPU_GRES.fullmatch(token)
+        if match is None:
+            return None
+        model = match[1]
+        counts[model] = counts.get(model, 0) + int(match[2])
+    return counts
+
+
+def _slurm_allocated_gpu_tres(value: str) -> dict[str | None, int] | None:
+    entries = []
+    for token in value.split(","):
+        key, separator, count = token.partition("=")
+        if (key == "gres/gpu" or key.startswith("gres/gpu:")) and separator:
+            entries.append(f"{key.removeprefix('gres/')}:{count}")
+    return _slurm_gpu_counts(",".join(entries)) if entries else None
+
+
+def _slurm_gpu_inventory(fields: Mapping[str, str]) -> NodeGpuInventory | None:
+    configured = _slurm_gpu_counts(fields.get("Gres"))
+    if configured is None or (None in configured and len(configured) > 1):
+        return None
+    configured = {model: count for model, count in configured.items() if count > 0}
+    if not configured:
+        return NodeGpuInventory((), 0)
+    used = _slurm_gpu_counts(fields.get("GresUsed"))
+    detailed = used is not None
+    if used is None:
+        used = _slurm_allocated_gpu_tres(fields.get("AllocTRES", ""))
+    allocated = None
+    if used is not None:
+        allocated = used.get(None)
+        if allocated is None and detailed:
+            allocated = sum(used.values())
+        if allocated is not None and allocated > sum(configured.values()):
+            allocated, used = None, None
+    models = []
+    for model, count in sorted(configured.items(), key=lambda item: item[0] or ""):
+        observed = None
+        if allocated == 0 or len(configured) == 1:
+            observed = allocated
+        if observed is None and used is not None:
+            observed = used.get(model)
+            if observed is None and detailed and used.keys() <= configured.keys():
+                observed = 0
+        models.append(
+            NodeGpuGroup(
+                model,
+                count,
+                observed if observed is not None and observed <= count else None,
+            )
+        )
+    return NodeGpuInventory(tuple(models), allocated)
+
+
 def local_node_inventory() -> tuple[NodeCpuInfo, ...]:
     """Observe the client host without measuring load or starting a process."""
     name = socket.gethostname()
@@ -153,6 +241,8 @@ def local_node_inventory() -> tuple[NodeCpuInfo, ...]:
             "available",
             logical_threads=os.cpu_count(),
             local_affinity_cpus=affinity,
+            memory_total_bytes=_local_memory_bytes("SC_PHYS_PAGES"),
+            memory_free_bytes=_local_memory_bytes("SC_AVPHYS_PAGES"),
         ),
     )
 
@@ -161,7 +251,7 @@ def slurm_node_inventory(
     transport: Transport, executable: str
 ) -> tuple[NodeCpuInfo, ...]:
     """Read configured node resources without depending on Slurm's JSON plugins."""
-    output = _read(transport, (executable, "--oneliner", "show", "nodes"))
+    output = _read(transport, (executable, "--details", "--oneliner", "show", "nodes"))
     nodes = []
     for line in output.splitlines():
         if not line.strip():
@@ -208,9 +298,32 @@ def slurm_node_inventory(
                 allocated,
                 _idle(state, effective, allocated),
                 threads,
+                memory_total_bytes=_mib_bytes(fields.get("RealMemory")),
+                memory_allocated_bytes=_mib_bytes(fields.get("AllocMem")),
+                memory_free_bytes=_mib_bytes(fields.get("FreeMem")),
+                gpus=_slurm_gpu_inventory(fields),
             )
         )
     return tuple(nodes)
+
+
+def _pbs_memory_bytes(value: object) -> int | None:
+    match = re.fullmatch(r"([0-9]{1,18})([kmgt]?)b", str(value).lower())
+    if match is None:
+        return None
+    return int(match[1]) << (10 * ("", "k", "m", "g", "t").index(match[2]))
+
+
+def _pbs_gpu_inventory(
+    total: int | None, allocated: int | None
+) -> NodeGpuInventory | None:
+    if total is None:
+        return None
+    if total == 0:
+        return NodeGpuInventory((), 0)
+    if allocated is not None and allocated > total:
+        allocated = None
+    return NodeGpuInventory((NodeGpuGroup(None, total, allocated),), allocated)
 
 
 def pbs_node_inventory(transport: Transport) -> tuple[NodeCpuInfo, ...]:
@@ -223,13 +336,13 @@ def pbs_node_inventory(transport: Transport) -> tuple[NodeCpuInfo, ...]:
         name = _name(key)
         if name is None or not isinstance(entry, dict):
             raise NodeInventoryQueryError("Malformed OpenPBS vnode record")
-        available = entry.get("resources_available")
-        assigned = entry.get("resources_assigned")
-        total = _count(available.get("ncpus")) if isinstance(available, dict) else None
-        host = _name(available.get("host")) if isinstance(available, dict) else None
-        allocated = (
-            _count(assigned.get("ncpus")) if isinstance(assigned, dict) else None
-        )
+        raw_available = entry.get("resources_available")
+        raw_assigned = entry.get("resources_assigned")
+        available = raw_available if isinstance(raw_available, dict) else {}
+        assigned = raw_assigned if isinstance(raw_assigned, dict) else {}
+        total = _count(available.get("ncpus"))
+        host = _name(available.get("host"))
+        allocated = _count(assigned.get("ncpus"))
         raw_state = entry.get("state")
         states = (
             set(re.split(r"[,\s]+", raw_state.casefold().strip()))
@@ -246,6 +359,11 @@ def pbs_node_inventory(transport: Transport) -> tuple[NodeCpuInfo, ...]:
                 total,
                 allocated,
                 _idle(state, total, allocated),
+                memory_total_bytes=_pbs_memory_bytes(available.get("mem")),
+                memory_allocated_bytes=_pbs_memory_bytes(assigned.get("mem")),
+                gpus=_pbs_gpu_inventory(
+                    _count(available.get("ngpus")), _count(assigned.get("ngpus"))
+                ),
             )
         )
     return tuple(nodes)
@@ -318,6 +436,16 @@ def _condor_machine(name: str, slots: list[Mapping[str, object]]) -> NodeCpuInfo
         if total is not None and remaining is not None and remaining > total:
             return unknown
         allocated = None if total is None or remaining is None else total - remaining
+        memory_total = _mib_bytes(parent.get("TotalSlotMemory"))
+        memory_remaining = _mib_bytes(parent.get("Memory"))
+        memory_allocated = None
+        if (
+            memory_total is not None
+            and memory_remaining is not None
+            and memory_remaining <= memory_total
+            and _count(parent.get("BrokenSlotMemory")) in {None, 0}
+        ):
+            memory_allocated = memory_total - memory_remaining
         return NodeCpuInfo(
             name,
             "machine",
@@ -326,16 +454,11 @@ def _condor_machine(name: str, slots: list[Mapping[str, object]]) -> NodeCpuInfo
             total,
             allocated,
             _condor_idle(parent, states[0], remaining),
+            memory_total_bytes=memory_total,
+            memory_allocated_bytes=memory_allocated,
         )
     totals = [_count(slot.get("Cpus")) for slot in roots]
-    allocated_counts = [
-        total
-        if str(slot.get("State", "")).casefold() in _CONDOR_CLAIMED
-        else None
-        if availability == "unknown"
-        else 0
-        for slot, availability, total in zip(roots, states, totals, strict=True)
-    ]
+    memory_totals = [_mib_bytes(slot.get("Memory")) for slot in roots]
     idle_counts = [
         _condor_idle(slot, availability, total)
         for slot, availability, total in zip(roots, states, totals, strict=True)
@@ -346,8 +469,27 @@ def _condor_machine(name: str, slots: list[Mapping[str, object]]) -> NodeCpuInfo
         name,
         state,
         _sum_known(totals),
-        _sum_known(allocated_counts),
+        _condor_allocated(roots, states, totals),
         _sum_known(idle_counts),
+        memory_total_bytes=_sum_known(memory_totals),
+        memory_allocated_bytes=_condor_allocated(roots, states, memory_totals),
+    )
+
+
+def _condor_allocated(
+    slots: list[Mapping[str, object]],
+    states: list[NodeAvailability],
+    totals: list[int | None],
+) -> int | None:
+    return _sum_known(
+        [
+            total
+            if str(slot.get("State", "")).casefold() in _CONDOR_CLAIMED
+            else None
+            if availability == "unknown"
+            else 0
+            for slot, availability, total in zip(slots, states, totals, strict=True)
+        ]
     )
 
 

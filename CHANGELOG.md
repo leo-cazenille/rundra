@@ -4,6 +4,9 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- `rundr nodes` and MCP `list_nodes` report per-node RAM and scheduler GPU
+  counts where available. Slurm GPU rows include the advertised model and
+  allocated count. Existing CPU fields are unchanged.
 - `list` and `inspect` show when Rundra last observed the saved scheduler
   state, or `unknown` when no timestamp was recorded. Neither command
   refreshes scheduler state.

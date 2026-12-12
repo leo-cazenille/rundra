@@ -841,13 +841,15 @@ availability state, configured time limit, and GRES text. When routes are
 configured, doctor checks that partitions exist and that route limits do not
 exceed scheduler limits. Pure `plan` never performs this query.
 
-The independent node inventory port exposes read-only per-node CPU snapshots
+The independent node inventory port exposes read-only per-node resource snapshots
 through `rundr nodes` and MCP `list_nodes`. Slurm, OpenPBS, HTCondor, and local
 adapters provide their scheduler-visible rows using existing target
 connections. Logical threads and local process affinity are reported separately
-from scheduler CPU counts. Unknown counts are explicit. The query does not
-modify placement, scheduler state, or Run records. See
-[Node CPU inventory](node-inventory.md) for backend semantics.
+from scheduler CPU counts. RAM is reported in bytes, separating configured RAM,
+scheduler allocations, and OS free RAM. GPU totals and per-model counts describe
+scheduler units where the backend exposes them; missing data is explicit.
+The query does not modify placement, scheduler state, or Run records. See
+[Node resource inventory](node-inventory.md) for backend semantics.
 
 The separate scheduler usage port queries concrete allocation identities from
 saved Run state. It does not infer logical-Task consumption from a worker
