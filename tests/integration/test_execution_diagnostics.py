@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from importlib.resources import files
@@ -215,3 +216,85 @@ def test_extended_probe_runs_the_existing_image_and_reports_tested_node(
         assert probe.stage == ("complete" if container_exit == 0 else "container")
     else:
         assert probe.stage != "complete"
+
+
+@pytest.mark.parametrize(
+    "matching", [True, False, pytest.param(None, id="without-image")]
+)
+def test_gpu_probe_compares_host_and_container_uuid_without_a_real_gpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching: bool | None
+) -> None:
+    device = "GPU-12345678-1234-1234-1234-123456789abc"
+    other = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", device)
+    nvidia = tmp_path / "nvidia-smi"
+    nvidia.write_text(
+        "#!/bin/sh\n"
+        + f"gpu={device}\n"
+        + (
+            '[ "${IN_CONTAINER:-}" != yes ] || gpu=' + other + "\n"
+            if matching is False
+            else ""
+        )
+        + 'printf "%s, NVIDIA RTX A6000, 49140, 550.54.15\\n" "$gpu"\n',
+        encoding="utf-8",
+    )
+    nvidia.chmod(0o700)
+    image = tmp_path / "probe.sif"
+    image.touch()
+    runtime = tmp_path / "apptainer"
+    runtime.write_text(
+        "#!/bin/sh\n"
+        '[ "$1 $2 $3" = "exec --cleanenv --nv" ] && [ -f "$4" ] || exit 27\n'
+        "shift 4\n"
+        'IN_CONTAINER=yes exec "$@"\n',
+        encoding="utf-8",
+    )
+    runtime.chmod(0o700)
+    target = Target(
+        name="gpu-probe",
+        transport=BackendConfig("local"),
+        scheduler=BackendConfig("slurm"),
+        staging=BackendConfig("local"),
+        container=BackendConfig("apptainer", {"executable": str(runtime)}),
+        workspace=tmp_path,
+    )
+
+    class ProbeScheduler:
+        def submit(self, group: SchedulerGroup) -> SimpleNamespace:
+            unit = group.units[0]
+            assert unit.resources.gpus_per_task == 1
+            result = LocalTransport().run(unit.command)
+            assert result.exit_code == 0, result.stderr
+            return SimpleNamespace(reference=SchedulerReference("17"))
+
+        def query(self, references: tuple[SchedulerReference, ...]):
+            return (
+                SchedulerObservation(
+                    references[0], ExecutionState.SUCCEEDED, "COMPLETED"
+                ),
+            )
+
+    monkeypatch.setattr(
+        capability_doctor,
+        "scheduler_for_target",
+        lambda *args, **kwargs: ProbeScheduler(),
+    )
+    resources = capability_doctor._scheduler_probe_resources(
+        target, experiment_source=None, probe_gpu=True
+    )
+    assert resources.nodes == 1 and resources.gpus_per_task == 1
+    check, probe = capability_doctor._scheduler_probe(
+        target,
+        1,
+        resources,
+        image=image if matching is not None else None,
+        probe_gpu=True,
+    )
+    assert check.status == ("fail" if matching is False else "pass")
+    assert probe is not None and probe.gpu_host is not None
+    assert probe.gpu_host.gpu_scope == "uuid_mask"
+    assert probe.gpu_host.gpus[0].memory_total_bytes == 49140 << 20
+    assert probe.gpu_host.gpus[0].driver_version == "550.54.15"
+    assert probe.matching_container_devices is matching

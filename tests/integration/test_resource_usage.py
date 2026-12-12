@@ -97,9 +97,34 @@ def test_local_opt_in_records_usage_and_preserves_cli_mcp_parity(
     assert mcp_document["usage"]["items"] == document["usage"]["items"]
     assert record_path.read_bytes() == before
     assert (tmp_path / "out/results/result-17.json").is_file()
+    assert (
+        main(
+            [
+                "inspect",
+                run_id,
+                "--summary",
+                "--hardware",
+                "--data-dir",
+                str(records),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    hardware = json.loads(capsys.readouterr().out)["hardware"]
+    assert hardware["status"] == "available"
+    observed = hardware["items"][0]["observation"]
+    assert observed["node"]
+    assert observed["gpu_scope"] == "not_requested"
+    assert observed["gpus"] == []
     archive = tmp_path / "usage.tar.gz"
     exported = export_operation(
-        run_id, records, archive, include_results=False, include_usage=True
+        run_id,
+        records,
+        archive,
+        include_results=False,
+        include_usage=True,
+        include_hardware=True,
     )
     assert exported.ok, exported.error
     with tarfile.open(archive) as evidence:
@@ -109,6 +134,8 @@ def test_local_opt_in_records_usage_and_preserves_cli_mcp_parity(
         assert summary["scopes"]["task"][0]["measured"] == 1
         raw = evidence.extractfile(f"usage/{run_id}/task-0.json")
         assert raw is not None and json.load(raw)["items"][0] == sample
+        raw_hardware = evidence.extractfile(f"runs/{run_id}/hardware/0.json")
+        assert raw_hardware is not None and json.load(raw_hardware) == hardware
 
 
 def test_measurement_setup_failure_never_restarts_or_masks_task_failure(

@@ -4,6 +4,12 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- `doctor --scheduler-probe --probe-gpu` checks NVIDIA hardware in a one-GPU
+  Slurm allocation and can compare GPU visibility inside an existing image.
+- Slurm partition inventory reports all GRES groups, including mixed
+  partitions with more than one GPU model.
+- Task measurement can retain node and NVIDIA hardware evidence for
+  `inspect --hardware` and `export --include-hardware`.
 - `rundr nodes` and MCP `list_nodes` report per-node RAM and scheduler GPU
   counts where available. Slurm GPU rows include the advertised model and
   allocated count. Existing CPU fields are unchanged.

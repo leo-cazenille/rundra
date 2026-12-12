@@ -66,6 +66,7 @@ from rundra.domain.preparation import (
 )
 from rundra.domain.records import RunRecord
 from rundra.domain.states import ExecutionState, RetrievalState
+from rundra.orchestration.hardware import HardwareSnapshot, RunHardwarePage
 from rundra.orchestration.image_selection import image_prediction
 from rundra.orchestration.models import ExecutionPlan, ExecutionUnit
 from rundra.persistence import receipt_document, record_to_dict
@@ -327,22 +328,7 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                     "memory_total_bytes": item.memory_total_bytes,
                     "memory_allocated_bytes": item.memory_allocated_bytes,
                     "memory_free_bytes": item.memory_free_bytes,
-                    "gpus": (
-                        None
-                        if item.gpus is None
-                        else {
-                            "total": item.gpus.total,
-                            "allocated": item.gpus.allocated,
-                            "models": [
-                                {
-                                    "model": model.model,
-                                    "total": model.total,
-                                    "allocated": model.allocated,
-                                }
-                                for model in item.gpus.models
-                            ],
-                        }
-                    ),
+                    "gpus": _gpu_inventory_document(item.gpus),
                 }
                 for item in value.items
             ],
@@ -367,6 +353,22 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                     "max_walltime_seconds": item.max_walltime_seconds,
                     "max_walltime_raw": item.max_walltime_raw,
                     "gres": item.gres,
+                    **(
+                        {
+                            "gres_groups": [
+                                {
+                                    "gres": group.gres,
+                                    "node_count": group.node_count,
+                                    "gpus_per_node": _gpu_inventory_document(
+                                        group.gpus
+                                    ),
+                                }
+                                for group in item.gres_groups
+                            ],
+                        }
+                        if item.gres_groups
+                        else {}
+                    ),
                 }
                 for item in value.scheduler_inventory
             ],
@@ -396,6 +398,29 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
                     }
                 }
                 if value.container_probe is not None
+                else {}
+            ),
+            **(
+                {
+                    "gpu_probe": {
+                        "format_version": 1,
+                        "partition": value.gpu_probe.partition,
+                        "node": value.gpu_probe.node,
+                        "stage": value.gpu_probe.stage,
+                        "host": (
+                            value.gpu_probe.gpu_host.document()
+                            if value.gpu_probe.gpu_host is not None
+                            else None
+                        ),
+                        "container": (
+                            value.gpu_probe.gpu_container.document()
+                            if value.gpu_probe.gpu_container is not None
+                            else None
+                        ),
+                        "container_devices_match": value.gpu_probe.matching_container_devices,
+                    }
+                }
+                if value.gpu_probe is not None
                 else {}
             ),
             "checks": [
@@ -538,6 +563,8 @@ def result_document(result: OperationResult[Any]) -> dict[str, Any]:
         document["last_scheduler_observation_at"] = last_scheduler_observation_at(
             value.record
         )
+        if value.hardware is not None:
+            document["hardware"] = value.hardware.document()
         if value.diagnostics is not None:
             document["diagnostics"] = _diagnostics_document(value.diagnostics)
         else:
@@ -988,6 +1015,20 @@ def render_human(result: OperationResult[Any]) -> str:
             f"  [{check.status.upper()}] {check.name}: {check.message}"
             for check in value.checks
         )
+        for inventory_partition in value.scheduler_inventory:
+            lines.extend(
+                f"  {inventory_partition.name}: {group.node_count} node(s), GRES {group.gres}"
+                for group in inventory_partition.gres_groups
+            )
+        if value.gpu_probe is not None:
+            probe = value.gpu_probe
+            lines.append(f"GPU probe: {probe.stage} on {probe.node or 'unknown node'}")
+            for label, sample in (
+                ("Host", probe.gpu_host),
+                ("Container", probe.gpu_container),
+            ):
+                if sample is not None:
+                    lines.append(f"  {label}: {_human_hardware_sample(sample)}")
         lines.append(f"Ready: {'yes' if value.ready else 'no'}")
         lines.append(f"Verification complete: {'yes' if value.complete else 'no'}")
         if value.actions:
@@ -1172,16 +1213,19 @@ def render_human(result: OperationResult[Any]) -> str:
         record = value.record
         observation = _human_last_observation(last_scheduler_observation_at(record))
         if value.diagnostics is not None:
-            return f"{_human_diagnostics(value.diagnostics)}\n{observation}"
-        rendered = (
-            f"Run: {record.run.id}\nExperiment: {record.run.experiment_name}\n"
-            f"State: {record.run.state.value}\n"
-            f"{observation}\n"
-            f"Retrieval: {record.run.retrieval_state.value}\n"
-            f"Artifacts: {len(record.artifacts)}"
-        )
-        if value.retention is not None:
-            rendered += f"\nPurge attempts: {len(value.retention.attempts)}"
+            rendered = f"{_human_diagnostics(value.diagnostics)}\n{observation}"
+        else:
+            rendered = (
+                f"Run: {record.run.id}\nExperiment: {record.run.experiment_name}\n"
+                f"State: {record.run.state.value}\n"
+                f"{observation}\n"
+                f"Retrieval: {record.run.retrieval_state.value}\n"
+                f"Artifacts: {len(record.artifacts)}"
+            )
+            if value.retention is not None:
+                rendered += f"\nPurge attempts: {len(value.retention.attempts)}"
+        if value.hardware is not None:
+            rendered += "\n" + "\n".join(_human_hardware(value.hardware))
         return rendered
     if isinstance(value, PurgeValue):
         return (
@@ -1981,6 +2025,44 @@ def _run_value_document(value: RunValue) -> dict[str, Any]:
         "scheduler": record.run.target.scheduler.kind,
         "artifacts": [_artifact_document(item) for item in record.artifacts],
     }
+
+
+def _gpu_inventory_document(gpus: NodeGpuInventory | None) -> dict[str, Any] | None:
+    if gpus is None:
+        return None
+    return {
+        "total": gpus.total,
+        "allocated": gpus.allocated,
+        "models": [
+            {"model": model.model, "total": model.total, "allocated": model.allocated}
+            for model in gpus.models
+        ],
+    }
+
+
+def _human_hardware_sample(sample: HardwareSnapshot) -> str:
+    devices = ", ".join(
+        f"{item.model} ({_human_node_memory(item.memory_total_bytes)}, "
+        f"driver {item.driver_version or 'unknown'})"
+        for item in sample.gpus
+    )
+    return (
+        f"{sample.node} at {sample.observed_at.isoformat()}; GPUs {sample.gpu_scope}"
+        + (f": {devices}" if devices else "")
+    )
+
+
+def _human_hardware(page: RunHardwarePage) -> list[str]:
+    lines = [
+        f"Hardware observations: {page.status} (offset {page.offset}, total {page.total})"
+    ]
+    lines.extend(
+        f"  {task}: {_human_hardware_sample(sample) if sample is not None else 'not recorded'}"
+        for task, sample in page.items
+    )
+    if page.next_offset is not None:
+        lines.append(f"Next hardware page: --hardware-offset {page.next_offset}")
+    return lines
 
 
 def _human_node_memory(size_bytes: int | None) -> str:

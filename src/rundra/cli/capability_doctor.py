@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -35,6 +35,12 @@ from rundra.domain.preparation import (
     PreparationStorageConfig,
 )
 from rundra.domain.states import ExecutionState
+from rundra.orchestration.hardware import (
+    SNAPSHOT_FUNCTION,
+    HardwareReadError,
+    HardwareSnapshot,
+    read_hardware_snapshot,
+)
 from rundra.orchestration.models import PlanningError
 from rundra.orchestration.preparation import (
     inspect_prebuilt_selection,
@@ -90,6 +96,23 @@ class ContainerProbeObservation:
     partition: str | None
     node: str | None
     stage: str
+    gpu_host: HardwareSnapshot | None = None
+    gpu_container: HardwareSnapshot | None = None
+    gpu_container_requested: bool = False
+
+    @property
+    def matching_container_devices(self) -> bool | None:
+        if not self.gpu_container_requested or self.gpu_host is None:
+            return None
+        if not self.gpu_host.gpus:
+            return None
+        if self.gpu_container is None:
+            return False
+        host_ids = {item.uuid for item in self.gpu_host.gpus}
+        container_ids = {item.uuid for item in self.gpu_container.gpus}
+        if self.gpu_host.gpu_scope == "uuid_mask":
+            return host_ids <= container_ids
+        return bool(host_ids & container_ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +131,7 @@ class DoctorValue:
     durability: DoctorDurability | None = None
     format_version: int = 4
     container_probe: ContainerProbeObservation | None = None
+    gpu_probe: ContainerProbeObservation | None = None
 
     @property
     def ready(self) -> bool:
@@ -125,6 +149,7 @@ def doctor_operation(
     connect: bool = False,
     scheduler_probe: bool = False,
     probe_container: Path | None = None,
+    probe_gpu: bool = False,
     scheduler_inventory: bool = False,
     probe_timeout: int = 120,
     write_probe: bool = True,
@@ -146,6 +171,8 @@ def doctor_operation(
         return _usage("--probe-timeout must be from 1 to 600")
     if scheduler_probe and not write_probe:
         return _usage("--scheduler-probe requires local write probes")
+    if probe_gpu and (not scheduler_probe or target_name is None):
+        return _usage("--probe-gpu requires --scheduler-probe and a selected target")
     if probe_container is not None and (
         not scheduler_probe or target_name is None or not probe_container.is_absolute()
     ):
@@ -250,6 +277,16 @@ def doctor_operation(
         if probe_container is not None
         else None
     )
+    gpu_probe = (
+        ContainerProbeObservation(
+            None,
+            None,
+            "not_started",
+            gpu_container_requested=probe_container is not None,
+        )
+        if probe_gpu
+        else None
+    )
     if target_name:
         legacy = target_doctor_operation(source, target_name, connect=connect)
         if legacy.ok and legacy.value is not None:
@@ -297,6 +334,8 @@ def doctor_operation(
                 )
             if scheduler_probe and connected:
                 try:
+                    if probe_gpu and target.scheduler.kind != "slurm":
+                        raise ValueError("unsupported GPU probe scheduler")
                     if probe_container is not None and (
                         target.scheduler.kind != "slurm"
                         or target.container.kind != "apptainer"
@@ -305,26 +344,37 @@ def doctor_operation(
                     resources = _scheduler_probe_resources(
                         target,
                         experiment_source=(
-                            experiment_source if probe_container is not None else None
+                            experiment_source
+                            if probe_container is not None or probe_gpu
+                            else None
                         ),
+                        probe_gpu=probe_gpu,
                     )
                 except (ConfigError, PlanningError, ValueError):
                     checks.append(
                         DoctorCheck(
                             "scheduler_probe",
                             "fail",
-                            "scheduler submission probe failed"
+                            "GPU probe requires a Slurm target and valid GPU resources"
+                            if probe_gpu
+                            else "scheduler submission probe failed"
                             if probe_container is None
                             else "container probe requires a supported Slurm container target and valid resources",
                         )
                     )
                 else:
                     check, observation = _scheduler_probe(
-                        target, probe_timeout, resources, image=probe_container
+                        target,
+                        probe_timeout,
+                        resources,
+                        image=probe_container,
+                        probe_gpu=probe_gpu,
                     )
                     checks.append(check)
-                    if observation is not None:
+                    if observation is not None and probe_container is not None:
                         container_probe = observation
+                    if observation is not None and probe_gpu:
+                        gpu_probe = observation
             if scheduler_inventory and connected:
                 inventory, inventory_checks = _scheduler_inventory(target)
                 checks.extend(inventory_checks)
@@ -548,6 +598,7 @@ def doctor_operation(
             inventory,
             durability,
             container_probe=container_probe,
+            gpu_probe=gpu_probe,
         ),
     )
 
@@ -1083,12 +1134,14 @@ def _scheduler_inventory(
 
 
 def _scheduler_probe_resources(
-    target: Target, *, experiment_source: Path | None
+    target: Target, *, experiment_source: Path | None, probe_gpu: bool = False
 ) -> ResourceRequest:
     native = {}
-    gpus = 0
+    gpus = int(probe_gpu)
     if experiment_source is not None:
         experiment = load_experiment(experiment_source)
+        if probe_gpu and experiment.resources.gpus_per_task < 1:
+            raise ValueError("GPU probe experiment does not request GPUs")
         routed, _ = route_scheduler_resources(experiment.resources, target)
         native = {
             "slurm": {
@@ -1117,7 +1170,10 @@ def _scheduler_probe(
     resources: ResourceRequest,
     *,
     image: Path | None = None,
+    probe_gpu: bool = False,
 ) -> tuple[DoctorCheck, ContainerProbeObservation | None]:
+    if probe_gpu and (resources.nodes != 1 or resources.gpus_per_task != 1):
+        raise ValueError("GPU probe requires a bounded allocation with one GPU")
     remote = target.transport.kind != "local"
     transport: LocalTransport | SSHTransport = (
         _transport(target) if remote else LocalTransport()
@@ -1131,13 +1187,37 @@ def _scheduler_probe(
     marker = root / "marker"
     hostname = root / "hostname"
     stage_path = root / "stage"
+    host_hardware = root / "host-hardware"
+    container_hardware = root / "container-hardware"
+    extended = image is not None or probe_gpu
     partition = resources.native.get("slurm", {}).get("partition")
     probe = ContainerProbeObservation(
-        partition if isinstance(partition, str) else None, None, "not_started"
+        partition if isinstance(partition, str) else None,
+        None,
+        "not_started",
+        gpu_container_requested=probe_gpu and image is not None,
     )
     log_names: tuple[str, ...] = ()
     scheduler: Scheduler | None = None
     reference: SchedulerReference | None = None
+
+    def read_evidence() -> ContainerProbeObservation:
+        observed = _read_container_probe(transport, hostname, stage_path, probe)
+        if not probe_gpu:
+            return observed
+        try:
+            return replace(
+                observed,
+                gpu_host=read_hardware_snapshot(transport, host_hardware),
+                gpu_container=(
+                    read_hardware_snapshot(transport, container_hardware)
+                    if image is not None
+                    else None
+                ),
+            )
+        except HardwareReadError:
+            return observed
+
     try:
         if (
             remote
@@ -1185,10 +1265,20 @@ hostname > "$hostname_path"
                 else target.execution_storage.cpu_environment
             )
             command_arguments = (*command_arguments, scratch_environment)
+        executable = "apptainer"
+        if probe_gpu:
+            script += (
+                SNAPSHOT_FUNCTION
+                + '\nprintf "%s\\n" gpu_host > "$5"\n'
+                + 'rundra_hardware_snapshot "$9" 1\n'
+            )
         if image is not None:
-            executable = target.container.options.get("executable", "apptainer")
-            if not isinstance(executable, str):
+            configured_executable = target.container.options.get(
+                "executable", "apptainer"
+            )
+            if not isinstance(configured_executable, str):
                 raise ValueError("invalid container executable")
+            executable = configured_executable
             script = (
                 "set -eu\n"
                 'hostname > "$3"\n'
@@ -1205,18 +1295,28 @@ if [ "$8" = gpu ]; then
 else
   "$6" exec --cleanenv "$7" /bin/true >/dev/null 2>&1
 fi
-printf '%s\\n' complete > "$5"
 """
             )
+        if probe_gpu and image is not None:
+            script += (
+                'printf "%s\\n" gpu_container > "$5"\n'
+                'rundra_hardware_snapshot "${10}" 1 "$6" exec --cleanenv --nv "$7"\n'
+            )
+        if extended:
+            script += 'printf "%s\\n" complete > "$5"\n'
+            # Keep positional arguments stable without passing empty argv
+            # entries. The script only reads optional values when enabled.
             command_arguments = (
                 token,
                 str(marker),
                 str(hostname),
-                scratch_environment,
+                scratch_environment or "-",
                 str(stage_path),
                 executable,
-                str(image),
+                "-" if image is None else str(image),
                 "gpu" if resources.gpus_per_task else "cpu",
+                str(host_hardware),
+                str(container_hardware),
             )
         unit = SchedulerUnit(
             TaskId("task_000000"),
@@ -1224,7 +1324,7 @@ printf '%s\\n' complete > "$5"
             resources,
         )
         reference = scheduler.submit(SchedulerGroup((unit,))).reference
-        if image is not None and re.fullmatch(r"[0-9]+", reference.native_id):
+        if extended and re.fullmatch(r"[0-9]+", reference.native_id):
             log_names = tuple(
                 str(root / f"{reference.native_id}.{suffix}")
                 for suffix in ("stdout", "stderr")
@@ -1237,26 +1337,41 @@ printf '%s\\n' complete > "$5"
         if observation.state not in _TERMINAL:
             scheduler.cancel((reference,))
             reference = None
-            if image is not None:
-                probe = _read_container_probe(transport, hostname, stage_path, probe)
+            if extended:
+                probe = read_evidence()
             return (
                 DoctorCheck(
                     "scheduler_probe",
                     "warning",
                     "scheduler accepted the probe but it did not finish before timeout",
                 ),
-                probe if image is not None else None,
+                probe if extended else None,
             )
         reference = None
-        if image is not None:
-            probe = _read_container_probe(transport, hostname, stage_path, probe)
+        if extended:
+            probe = read_evidence()
         result = transport.run(Command(("cat", "--", str(marker))))
         if (
             observation.state != ExecutionState.SUCCEEDED
             or result.stdout != token
-            or (image is not None and probe.stage != "complete")
+            or (extended and probe.stage != "complete")
         ):
             raise RuntimeError("marker unavailable")
+        if probe_gpu and (
+            probe.gpu_host is None
+            or not probe.gpu_host.gpus
+            or probe.matching_container_devices is False
+        ):
+            return (
+                DoctorCheck(
+                    "scheduler_probe",
+                    "fail",
+                    "GPU probe could not confirm NVIDIA device visibility"
+                    if probe.gpu_host is None or not probe.gpu_host.gpus
+                    else "container GPU probe did not see the matching host device",
+                ),
+                probe,
+            )
         message = "scheduler submission and compute-side workspace access succeeded"
         if target.execution_storage is not None:
             message += (
@@ -1267,18 +1382,22 @@ printf '%s\\n' complete > "$5"
             message += (
                 f"; existing container executed on {probe.node or 'an unreported node'}"
             )
+        if probe_gpu:
+            message += "; NVIDIA GPU hardware was observed inside the allocation"
         return DoctorCheck(
             "scheduler_probe", "pass", message
-        ), probe if image is not None else None
+        ), probe if extended else None
     except Exception:
         message = (
-            "scheduler submission probe failed"
+            f"GPU scheduler probe failed at {probe.stage} on {probe.node or 'an unreported node'}"
+            if probe_gpu
+            else "scheduler submission probe failed"
             if image is None
             else f"container scheduler probe failed at {probe.stage} on {probe.node or 'an unreported node'}"
         )
         return DoctorCheck(
             "scheduler_probe", "fail", message
-        ), probe if image is not None else None
+        ), probe if extended else None
     finally:
         if reference is not None and scheduler is not None:
             try:
@@ -1297,6 +1416,8 @@ printf '%s\\n' complete > "$5"
                         str(marker),
                         str(hostname),
                         str(stage_path),
+                        str(host_hardware),
+                        str(container_hardware),
                         *log_names,
                     )
                 )
@@ -1327,11 +1448,20 @@ def _read_container_probe(
     if result.exit_code != 0 or len(rows) != 2:
         return probe
     node, stage = rows
-    return ContainerProbeObservation(
-        probe.partition,
-        node if re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", node) else None,
-        stage
-        if stage in {"scratch", "account", "image", "container", "complete"}
+    return replace(
+        probe,
+        node=node if re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", node) else None,
+        stage=stage
+        if stage
+        in {
+            "scratch",
+            "account",
+            "image",
+            "container",
+            "gpu_host",
+            "gpu_container",
+            "complete",
+        }
         else probe.stage,
     )
 

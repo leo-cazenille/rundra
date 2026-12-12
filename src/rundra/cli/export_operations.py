@@ -13,7 +13,7 @@ from typing import BinaryIO
 
 from rundra.adapters._local_paths import resolve_write_destination
 from rundra.cli.campaign_usage import archive_usage
-from rundra.cli.operations import _load_record
+from rundra.cli.operations import _load_record, run_hardware_page
 from rundra.cli.retained_inputs import RetainedInputError, RetainedInputs
 from rundra.cli.retry_operations import LINEAGE_DIRECTORY
 from rundra.domain.campaigns import CampaignId
@@ -84,6 +84,7 @@ def export_operation(
     *,
     include_results: bool,
     include_usage: bool = False,
+    include_hardware: bool = False,
 ) -> OperationResult[ExportValue]:
     """Publish a local, read-only Run or campaign evidence archive."""
     temporary_path: Path | None = None
@@ -130,6 +131,8 @@ def export_operation(
                     archive_usage(selector, data_dir, bundle.add_json)
                 for record in records:
                     result_count += _add_run(bundle, record, data_dir, include_results)
+                    if include_hardware:
+                        _add_hardware(bundle, record)
                 bundle.add_json(
                     "manifest.json",
                     {
@@ -171,6 +174,14 @@ def export_operation(
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+
+
+def _add_hardware(bundle: _Bundle, record: RunRecord) -> None:
+    offset: int | None = 0
+    while offset is not None:
+        page = run_hardware_page(record, offset)
+        bundle.add_json(f"runs/{record.run.id}/hardware/{offset}.json", page.document())
+        offset = page.next_offset
 
 
 def _add_run(

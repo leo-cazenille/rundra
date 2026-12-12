@@ -60,5 +60,53 @@ with JSON output for HTCondor. Missing inventory support is reported as
 `NODE_INVENTORY_QUERY_FAILED`. A node not present in a successful query
 reports `NODE_NOT_FOUND`.
 
-`doctor --scheduler-inventory` still reports partition metadata. Neither
-command changes automatic placement or the CPUs requested by a Run.
+`doctor --connect --scheduler-inventory` reports Slurm partition metadata.
+For partitions with several hardware configurations, use `gres_groups`: each
+group includes its node count and configured GPUs per node. The original
+`gres` field still carries the first reported group for compatibility.
+Neither inventory command changes automatic placement or resource requests.
+
+## Check GPU hardware in an allocation
+
+```bash
+rundr doctor --target NAME --scheduler-probe --probe-gpu --json
+rundr doctor EXPERIMENT --profile PROFILE --scheduler-probe --probe-gpu \
+  --probe-container /shared/images/my-image.sif --json
+```
+
+This submits one Slurm probe for one GPU, one CPU, and a one-minute walltime.
+Rundra uses the configured routes and does not change account or QOS policy.
+If you supply an experiment, it must request GPUs. Only add
+`--probe-container` for an existing Apptainer-compatible image.
+
+The `doctor.gpu_probe` report records the node, GPU model, VRAM capacity, and
+driver version observed by `nvidia-smi`. With a container, Rundra compares the
+device identities observed on the host and in the image. A `uuid_mask` scope
+means the listed devices match a GPU UUID mask in the job environment.
+`visible_only` means the devices were visible to the probe; their identity
+within the scheduler allocation was not established. Numeric GPU indices are
+not used to infer device identity. A match checks NVIDIA device visibility,
+not CUDA execution or a particular amount of free VRAM. See the
+[NVIDIA query reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html).
+
+## Keep hardware evidence from a Run
+
+Set `measure_tasks: true` in an experiment v2 file to opt in to Task
+measurements, including a hardware snapshot at each Task start. Rundra
+records the node and, for GPU requests, the available NVIDIA device
+observations on the execution host. Missing telemetry does not fail or
+rerun a Task. The snapshot describes hardware visibility at launch, not
+GPU utilization and not the VRAM assigned to an individual MIG slice.
+
+```bash
+rundr inspect RUN_ID --summary --hardware --json
+rundr inspect RUN_ID --summary --hardware --hardware-offset 64 --json
+rundr export RUN_OR_CAMPAIGN_ID --include-hardware --destination evidence.tar.gz
+```
+
+Inspect returns up to 64 Tasks per page. Follow `hardware.next_offset` until
+it is null. By default neither inspect nor export reads the hardware
+sidecars. The opt-in operations read previously captured evidence; they do
+not submit jobs or query the scheduler. Remote Run evidence requires
+access to the recorded workspace. An export includes each available page
+under `runs/RUN_ID/hardware/` and hashes it in the manifest.

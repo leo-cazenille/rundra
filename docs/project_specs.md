@@ -837,7 +837,9 @@ constraint, and exclusive settings retain their existing explicit semantics.
 
 `doctor --connect --scheduler-inventory` performs a read-only Slurm inventory
 and submits no job. Structured output reports partition identity, default and
-availability state, configured time limit, and GRES text. When routes are
+availability state, configured time limit, and all per-node GRES groups with
+their node counts. The legacy `gres` string remains the first reported group.
+When routes are
 configured, doctor checks that partitions exist and that route limits do not
 exceed scheduler limits. Pure `plan` never performs this query.
 
@@ -1488,7 +1490,17 @@ The optional `doctor --scheduler-probe --probe-container TARGET_IMAGE`
 operation uses an existing target image in a bounded Slurm allocation. It
 reports the selected partition, observed node, and stage reached, including
 scratch, account resolution, image access, and container startup. The
-existing scheduler probe retains its previous scope.
+existing scheduler probe retains its previous scope. `--probe-gpu` is a
+separate opt-in to a one-GPU Slurm allocation and records bounded NVIDIA
+hardware observations. The optional image probe compares device identities
+without interpreting numeric GPU enumeration as allocation identity.
+
+With `measure_tasks: true`, the Task wrapper also makes one best-effort
+hardware observation before execution. It writes bounded evidence beside
+the other Task measurements without changing the saved RunRecord or the
+Task's outcome. `inspect --hardware` pages this saved data, and
+`export --include-hardware` archives it as checksummed evidence. See
+[Node resource inventory](node-inventory.md#keep-hardware-evidence-from-a-run).
 
 Raw execution outputs should remain conceptually distinct from later analysis.
 

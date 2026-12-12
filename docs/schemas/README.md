@@ -75,6 +75,15 @@ scheduler-allocated, and OS-free memory. GPU inventory is an object containing
 `total`, `allocated`, and `models` with per-model counts. Unknown values are
 `null`; zero is a known zero. See [Node inventory](../node-inventory.md).
 
+The [v34 CLI surface](cli-surface-v34.json) adds the opt-in GPU probe and
+hardware evidence flags. Doctor v4 can include partition `gres_groups` and
+`gpu_probe` v1. The latter reports the partition, node, stage, host and
+container observations, and a nullable device match flag. Inspect's optional
+`hardware` page v1 has an offset, limit, total, next offset, and one item per
+selected Task. An observation contains a node, time, GPU scope, and device
+model, VRAM bytes, and driver fields. These fields are additive; the embedded
+RunRecord is unchanged.
+
 The [v32 CLI surface](cli-surface-v32.json) adds `usage`. The command and
 MCP `get_usage` both return [usage v1](usage-success-v1.json). It separates
 job, preparation, and Task scopes and uses null for unavailable metrics.

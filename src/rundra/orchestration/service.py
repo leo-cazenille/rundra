@@ -38,6 +38,7 @@ from rundra.domain.states import (
 )
 from rundra.domain.sweeps import ExpandedConfig
 from rundra.execution_diagnostics import required_outputs_command
+from rundra.orchestration.hardware import record_task_hardware_command
 from rundra.orchestration.journal_delta import (
     COMPACT_JOURNAL_SELECTION,
     read_journal_delta,
@@ -1334,6 +1335,7 @@ class OrchestrationService:
                         task_id=str(unit.task_id),
                         seed=str(unit.seed),
                         measure=request.experiment.measure_tasks,
+                        gpu_requested=unit.resources.gpus_per_task > 0,
                     ),
                 )
                 for unit in (() if compact_units else units)
@@ -1347,6 +1349,7 @@ class OrchestrationService:
                     task_id=_COMPACT_TASK_ID,
                     seed=_COMPACT_SEED,
                     measure=request.experiment.measure_tasks,
+                    gpu_requested=unit.resources.gpus_per_task > 0,
                 )
                 for unit in compact_units
             )
@@ -2970,11 +2973,18 @@ def _build_task_command(
     task_id: str,
     seed: str,
     measure: bool = False,
+    gpu_requested: bool = False,
 ) -> Command:
     command = runtime.build_command(request)
     if measure:
         command = measure_task_command(
             command, metadata_root=workspace.metadata, task_id=task_id
+        )
+        command = record_task_hardware_command(
+            command,
+            metadata_root=workspace.metadata,
+            task_id=task_id,
+            gpu_requested=gpu_requested,
         )
     if not paths:
         return command

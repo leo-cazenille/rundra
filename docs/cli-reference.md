@@ -10,7 +10,7 @@ command. `-h`/`--help` is human-oriented and its formatting is not stable.
 | `validate` | `EXPERIMENT` or `CAMPAIGN_FILE` | `--campaign`, `--project-file`, `--json` | Validate experiment or campaign YAML without executing. |
 | `plan` | `EXPERIMENT` or `CAMPAIGN_FILE` | launch options, `--campaign`, `--placement`, repeated `--candidate-target`, `--source-root`, preparation options, `--execution-strategy`, `--retrieval`, `--workers`, `--task-slots-per-worker`, `--json` | Resolve and inspect execution. Ordinary plans are offline; automatic placement performs declared read-only target observations. |
 | `targets` | none | `--targets-file`, `--json` | Validate and list configured targets. |
-| `doctor` | optional `EXPERIMENT` | launch path overrides, seed selectors for placement, `--placement`, repeated `--candidate-target`, `--connect`, `--offline`, `--local-target-access`, `--prepare-location`, `--scheduler-inventory`, `--scheduler-probe`, `--probe-container TARGET_IMAGE`, `--probe-timeout`, `--no-write-probe`, `--agent`, `--verify-run-store TOKEN`, `--json` | Audit installation, durable sandbox storage, target access, reversible staging, preparation caches, read-only scheduler inventory, and an optional bounded scheduler submission. |
+| `doctor` | optional `EXPERIMENT` | launch path overrides, seed selectors for placement, `--placement`, repeated `--candidate-target`, `--connect`, `--offline`, `--local-target-access`, `--prepare-location`, `--scheduler-inventory`, `--scheduler-probe`, `--probe-container TARGET_IMAGE`, `--probe-gpu`, `--probe-timeout`, `--no-write-probe`, `--agent`, `--verify-run-store TOKEN`, `--json` | Audit installation, durable sandbox storage, target access, reversible staging, preparation caches, read-only scheduler inventory, and an optional bounded scheduler submission. |
 | `run` | `EXPERIMENT` | plan options plus `--source-root`, `--destination`, `--data-dir`, `--workers`, `--task-slots-per-worker`, `--verbose`, `--progress`, `--progress-interval`, `--json` | Execute synchronously, persist, reconcile, and fetch requested outputs. |
 | `wait` | `RUN_ID` or `--last` | `--timeout`, `--poll-interval`, `--query-failure-limit N`, `--notify`, `--notify-file PATH`, `--data-dir`, `--verbose`, `--progress`, `--progress-interval`, `--json` | Reconcile until terminal or a renewable timeout; optionally emit an alert or atomic terminal JSON file. |
 | `await` | one or more `RUN_ID` values | `--until all`/`any`, `--timeout`, `--poll-interval`, `--query-failure-limit N`, `--fail-on-run-failure`, `--diagnostics`, `--notify-file PATH`, `--data-dir`, `--json` | Wait silently for an aggregate terminal condition and emit one compact final result. |
@@ -19,7 +19,7 @@ command. `-h`/`--help` is human-oriented and its formatting is not stable.
 | `submit` | `EXPERIMENT` | same as `run` | Submit asynchronously when the selected scheduler supports it. |
 | `resume` | `RUN_ID`, `CAMPAIGN_ID`, or `--last` | launch paths, `--confirm-tasks`, `--data-dir`, `--json` | Recover an interrupted submission without duplication. |
 | `retry` | `RUN_ID` or `CAMPAIGN_ID` | `--failed`, `--launch`, `--target`, `--targets-file`, `--image`, `--confirm-tasks`, `--destination`, `--data-dir`, `--json` | Preview failed Task coordinates and start a linked retry only after confirming the count. |
-| `export` | `RUN_ID` or `CAMPAIGN_ID` | `--destination`, `--include-results`, `--data-dir`, `--json` | Write a checksummed evidence archive. |
+| `export` | `RUN_ID` or `CAMPAIGN_ID` | `--destination`, `--include-results`, `--include-usage`, `--include-hardware`, `--data-dir`, `--json` | Write a checksummed evidence archive. |
 | `resolve-submission` | `RUN_ID` or `--last` | `--not-submitted`, `--confirm RUN_ID`, `--data-dir`, `--json` | Close an unknown submission only after proving no scheduler job exists. |
 | `status` | `RUN_ID` or `--last` | `--summary`, `--diagnostics`, `--data-dir`, `--json` | Reconcile scheduler state; `--summary` omits per-Task detail. |
 | `tasks` | `RUN_ID` or `--last` | `--offset`, `--limit`, `--data-dir`, `--json` | Return one bounded Task-state page. |
@@ -27,7 +27,7 @@ command. `-h`/`--help` is human-oriented and its formatting is not stable.
 | `list` | none | `--kind run|campaign|all`, `--offset`, `--limit`, `--include-tasks`, `--data-dir`, `--json` | Page through compact Run and/or campaign summaries. |
 | `logs` | `RUN_ID`, `CAMPAIGN_ID`, or `--last` | `--task`, `--launch`, `--preparation`, `--data-dir`, `--json` | Read framework-managed Task or preparation logs. |
 | `fetch` | `RUN_ID` or `--last` | `--destination`, repeatable `--task`, `--mode`, `--extract`, `--summary`, progress options, `--data-dir`, `--json` | Retrieve all or selected artifacts idempotently; `--summary` omits the artifact list. |
-| `inspect` | `RUN_ID` or `--last` | `--summary`, `--diagnostics`, `--data-dir`, `--json` | Return the complete RunRecord, a lifecycle summary, or a diagnostic report. |
+| `inspect` | `RUN_ID` or `--last` | `--summary`, `--diagnostics`, `--hardware`, `--hardware-offset`, `--data-dir`, `--json` | Return the complete RunRecord, a lifecycle summary, or a diagnostic report. |
 | `cancel` | `RUN_ID` or `--last` | `--data-dir`, `--json` | Reconcile and cancel active scheduler work. |
 | `purge` | `RUN_ID` or `--last` | `--workspace`, `--confirm RUN_ID`, `--dry-run`, `--data-dir`, `--json` | Preview or delete terminal Run data. |
 
@@ -441,6 +441,8 @@ Use `rundr nodes --target NAME [--node NODE] [--json]` for a
 [read-only node resource snapshot](node-inventory.md) on Slurm, OpenPBS,
 HTCondor, or local. It reports scheduler CPU counts, logical threads, RAM, and
 GPU inventory when available, with pagination via `--limit` and `--offset`.
+See [GPU probes and saved hardware evidence](node-inventory.md#check-gpu-hardware-in-an-allocation)
+for the separate opt-in allocation and provenance features.
 
 `rundr usage RUN_ID` reads job accounting. `--preparation` selects the
 preparation job, and `--tasks` or `--task TASK_ID` reads measurements from

@@ -215,6 +215,11 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--connect", action="store_true")
     doctor.add_argument("--scheduler-probe", action="store_true")
     doctor.add_argument("--probe-container", type=Path, metavar="TARGET_IMAGE")
+    doctor.add_argument(
+        "--probe-gpu",
+        action="store_true",
+        help="inspect NVIDIA hardware in a one-GPU Slurm allocation",
+    )
     doctor.add_argument("--scheduler-inventory", action="store_true")
     doctor.add_argument("--probe-timeout", type=int, default=120)
     doctor.add_argument("--no-write-probe", action="store_true")
@@ -432,6 +437,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run_selector(inspect)
     inspect.add_argument("--summary", action="store_true")
     inspect.add_argument("--diagnostics", action="store_true")
+    inspect.add_argument("--hardware", action="store_true")
+    inspect.add_argument("--hardware-offset", type=int, default=0)
     _add_store_option(inspect)
     _add_json_option(inspect)
 
@@ -483,6 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("run_id", metavar="RUN_ID_OR_CAMPAIGN")
     export.add_argument("--destination", required=True, type=Path)
     export.add_argument("--include-results", action="store_true")
+    export.add_argument("--include-hardware", action="store_true")
     _add_store_option(export)
     export.add_argument(
         "--include-usage",
@@ -1066,10 +1074,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.destination,
             include_results=arguments.include_results,
             include_usage=arguments.include_usage,
+            include_hardware=arguments.include_hardware,
         )
     elif arguments.command == "doctor":
         if (
-            arguments.probe_container is not None
+            (arguments.probe_container is not None or arguments.probe_gpu)
             and arguments.experiment is not None
             and (
                 _campaign_requested(arguments.experiment, arguments.campaign)
@@ -1080,7 +1089,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "doctor",
                 OperationError(
                     "CLI_USAGE_ERROR",
-                    "--probe-container requires a single target",
+                    "--probe-gpu and --probe-container require a single target",
                 ),
             )
         elif arguments.experiment is not None and _campaign_requested(
@@ -1114,6 +1123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 connect=arguments.connect,
                 scheduler_probe=arguments.scheduler_probe,
                 probe_container=arguments.probe_container,
+                probe_gpu=arguments.probe_gpu,
                 scheduler_inventory=arguments.scheduler_inventory,
                 probe_timeout=arguments.probe_timeout,
                 write_probe=not arguments.no_write_probe,
@@ -1150,6 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     connect=arguments.connect,
                     scheduler_probe=arguments.scheduler_probe,
                     probe_container=arguments.probe_container,
+                    probe_gpu=arguments.probe_gpu,
                     scheduler_inventory=arguments.scheduler_inventory,
                     probe_timeout=arguments.probe_timeout,
                     write_probe=not arguments.no_write_probe,
@@ -1533,11 +1544,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 summary=arguments.summary,
             )
     elif arguments.command == "inspect":
-        if _is_campaign_id(arguments.run_id) and arguments.diagnostics:
+        if arguments.hardware_offset and not arguments.hardware:
             result = OperationResult.failure(
                 "inspect",
                 OperationError(
-                    "CLI_USAGE_ERROR", "--diagnostics requires a child Run ID"
+                    "CLI_USAGE_ERROR", "--hardware-offset requires --hardware"
+                ),
+            )
+        elif _is_campaign_id(arguments.run_id) and (
+            arguments.diagnostics or arguments.hardware
+        ):
+            result = OperationResult.failure(
+                "inspect",
+                OperationError(
+                    "CLI_USAGE_ERROR",
+                    "--diagnostics and --hardware require a child Run ID",
                 ),
             )
         elif _is_campaign_id(arguments.run_id):
@@ -1551,6 +1572,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 receipts=PurgeReceiptStore(arguments.data_dir),
                 summary=arguments.summary,
                 diagnostics=arguments.diagnostics,
+                hardware_offset=arguments.hardware_offset
+                if arguments.hardware
+                else None,
                 task_store=(
                     SqliteTaskStore(arguments.data_dir)
                     if arguments.diagnostics

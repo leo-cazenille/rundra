@@ -93,6 +93,12 @@ from rundra.execution_diagnostics import (
     ExecutionDiagnostic,
     read_execution_diagnostics,
 )
+from rundra.orchestration.hardware import (
+    HARDWARE_PAGE_SIZE,
+    HardwareReadError,
+    RunHardwarePage,
+    read_task_hardware,
+)
 from rundra.orchestration.models import ExecutionPlan, PlanningError
 from rundra.orchestration.planner import (
     compact_seed_range,
@@ -511,6 +517,7 @@ class InspectValue:
     retention: PurgeReceipt | None = None
     summary: bool = False
     diagnostics: RunDiagnosticsValue | None = None
+    hardware: RunHardwarePage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3180,7 +3187,13 @@ def inspect_operation(
     summary: bool = False,
     diagnostics: bool = False,
     task_store: SqliteTaskStore | None = None,
+    hardware_offset: int | None = None,
 ) -> OperationResult[InspectValue]:
+    if hardware_offset is not None and hardware_offset < 0:
+        return OperationResult.failure(
+            "inspect",
+            OperationError("CLI_USAGE_ERROR", "Hardware offset must be nonnegative"),
+        )
     record, error = _load_record(run_id, store)
     if error is not None:
         return OperationResult.failure("inspect", error)
@@ -3201,8 +3214,44 @@ def inspect_operation(
                 pass
         status = _status_value(record, counts, include_tasks=False)
         report = _run_diagnostics(record, status.task_counts)
+    hardware = (
+        None if hardware_offset is None else run_hardware_page(record, hardware_offset)
+    )
     return OperationResult.success(
-        "inspect", InspectValue(record, retention, summary, report)
+        "inspect", InspectValue(record, retention, summary, report, hardware)
+    )
+
+
+def run_hardware_page(record: RunRecord, offset: int) -> RunHardwarePage:
+    """Read one bounded snapshot page without refreshing the scheduler."""
+    space = record.task_space
+    total = space.task_count if space is not None else len(record.run.tasks)
+    if not record.experiment.measure_tasks:
+        return RunHardwarePage("not_enabled", total, offset)
+    end = min(offset + HARDWARE_PAGE_SIZE, total)
+    tasks = (
+        tuple(TaskId.from_ordinal(index) for index in range(offset, end))
+        if space is not None
+        else tuple(task.id for task in record.run.tasks[offset:end])
+    )
+    if not tasks:
+        return RunHardwarePage("not_recorded", total, offset)
+    try:
+        transport: Transport = (
+            LocalTransport()
+            if record.run.target.transport.kind == "local"
+            else _record_ssh_transport(record)
+        )
+        samples = read_task_hardware(
+            transport, _record_workspace(record).metadata, tasks
+        )
+    except (HardwareReadError, OSError, ValueError):
+        return RunHardwarePage("unavailable", total, offset)
+    return RunHardwarePage(
+        "available" if samples else "not_recorded",
+        total,
+        offset,
+        tuple((task, samples.get(task)) for task in tasks),
     )
 
 
