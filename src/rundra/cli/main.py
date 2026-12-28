@@ -16,6 +16,7 @@ from rundra.cli.campaign_operations import (
     CampaignAndRunListValue,
     CampaignPlanValue,
     campaign_artifacts_operation,
+    campaign_await_error,
     campaign_cancel_operation,
     campaign_doctor_operation,
     campaign_fetch_operation,
@@ -735,13 +736,16 @@ def _expand_campaign_run_ids(
             assert inspected.error is not None
             return OperationResult.failure("await", inspected.error)
         assert inspected.value is not None
+        error = campaign_await_error(inspected.value.record)
+        if error is not None:
+            return OperationResult.failure("await", error)
         expanded.extend(
             str(item.run_id)
             for item in inspected.value.record.launches
             if item.submission_state
-            not in {
-                CampaignSubmissionState.PENDING,
-                CampaignSubmissionState.NOT_ATTEMPTED,
+            in {
+                CampaignSubmissionState.SUBMITTED,
+                CampaignSubmissionState.CANCELLED,
             }
         )
     if not expanded:
@@ -1398,6 +1402,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.data_dir,
                 timeout=arguments.timeout,
                 poll_interval=arguments.poll_interval,
+                query_failure_limit=arguments.query_failure_limit,
             )
         else:
             result = wait_operation(

@@ -102,16 +102,34 @@ class JsonCampaignStore:
             self._sync_root()
 
     @contextmanager
+    def lifecycle_lock(self, campaign_id: CampaignId) -> Iterator[None]:
+        """Do not allow two coordinators to issue child operations concurrently."""
+        with self._lock(campaign_id, lifecycle=True):
+            yield
+
+    @contextmanager
     def operation_lock(self, campaign_id: CampaignId) -> Iterator[None]:
+        with self._lock(campaign_id, lifecycle=False):
+            yield
+
+    @contextmanager
+    def _lock(self, campaign_id: CampaignId, *, lifecycle: bool) -> Iterator[None]:
         self._ensure_root()
-        path = self._root / f".{campaign_id}.lock"
+        suffix = ".lifecycle" if lifecycle else ""
+        path = self._root / f".{campaign_id}{suffix}.lock"
         descriptor = os.open(
             path, os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600
         )
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise RunStoreError("Campaign lock is not a regular file")
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if lifecycle else 0)
+                fcntl.flock(descriptor, flags)
+            except BlockingIOError as error:
+                raise CampaignStoreConflictError(
+                    f"Campaign {campaign_id} already has an active coordinator"
+                ) from error
             yield
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)

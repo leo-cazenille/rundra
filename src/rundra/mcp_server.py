@@ -22,6 +22,7 @@ from rundra.cli.agent_guide import GUIDE, GUIDE_TOPICS
 from rundra.cli.campaign_operations import (
     CampaignAndRunListValue,
     CampaignPlanValue,
+    campaign_await_error,
     campaign_cancel_operation,
     campaign_fetch_operation,
     campaign_inspect_operation,
@@ -653,13 +654,16 @@ def build_server(
                         "await", OperationError("CAMPAIGN_STORE_ERROR", str(error))
                     )
                 )
+            campaign_error = campaign_await_error(record)
+            if campaign_error is not None:
+                return document(OperationResult.failure("await", campaign_error))
             expanded.extend(
                 str(launch.run_id)
                 for launch in record.launches
                 if launch.submission_state
-                not in {
-                    CampaignSubmissionState.PENDING,
-                    CampaignSubmissionState.NOT_ATTEMPTED,
+                in {
+                    CampaignSubmissionState.SUBMITTED,
+                    CampaignSubmissionState.CANCELLED,
                 }
             )
         result = await asyncio.to_thread(

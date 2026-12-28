@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import tempfile
 from collections.abc import Callable, Sequence
@@ -54,11 +56,12 @@ from rundra.domain.campaigns import (
     CampaignRecord,
     CampaignSubmissionState,
 )
-from rundra.domain.models import Artifact, RunId
+from rundra.domain.models import Artifact, RunId, TaskId
 from rundra.domain.placement import PlacementDecision
 from rundra.domain.preparation import PreparationStorageConfig
 from rundra.domain.scaling import SeedRange
 from rundra.domain.states import ExecutionState
+from rundra.orchestration.service import _DEFAULT_QUERY_FAILURE_LIMIT
 from rundra.persistence.campaign_store import JsonCampaignStore
 from rundra.persistence.errors import RunStoreError
 from rundra.persistence.json_store import JsonRunStore
@@ -235,10 +238,10 @@ class CampaignStatusValue:
             ExecutionState.CANCELLED,
         }:
             return "RUNNING"
-        if submission_states & {
-            CampaignSubmissionState.PENDING,
-            CampaignSubmissionState.NOT_ATTEMPTED,
-        }:
+        if CampaignSubmissionState.PENDING in submission_states:
+            return "PENDING"
+        if CampaignSubmissionState.NOT_ATTEMPTED in submission_states:
+            return "FAILED"
             return "PENDING"
         if CampaignSubmissionState.FAILED in submission_states or (
             ExecutionState.FAILED in runtime_states
@@ -673,6 +676,65 @@ def campaign_doctor_operation(
     )
 
 
+def _confirmation_error(
+    plan: CampaignPlanValue, confirmed: int | None
+) -> OperationError | None:
+    if confirmed is not None:
+        if type(confirmed) is int and confirmed == plan.total_tasks:
+            return None
+        return OperationError(
+            "CAMPAIGN_TASK_CONFIRMATION_MISMATCH",
+            f"Campaign requires --confirm-tasks {plan.total_tasks}",
+            {"expected": plan.total_tasks, "actual": confirmed},
+        )
+    for launch in plan.launches:
+        policy = launch.plan.plan.execution_policy
+        if policy is not None and launch.task_count >= policy.confirmation_threshold:
+            return OperationError(
+                "TASK_CONFIRMATION_REQUIRED",
+                f"Review the campaign and pass --confirm-tasks {plan.total_tasks}",
+                {"task_count": plan.total_tasks, "launch": launch.name},
+            )
+    return None
+
+
+def campaign_recovery_error(record: CampaignRecord) -> OperationError | None:
+    for child in record.launches:
+        if child.submission_state in {
+            CampaignSubmissionState.UNKNOWN,
+            CampaignSubmissionState.SUBMITTING,
+            CampaignSubmissionState.PENDING,
+        }:
+            return OperationError(
+                "CAMPAIGN_RECOVERY_REQUIRED",
+                f"Campaign {record.id} has an unresolved launch; use rundr resume {record.id}",
+                {
+                    "campaign_id": str(record.id),
+                    "launch": child.name,
+                    "run_id": str(child.run_id),
+                    "state": child.submission_state.value,
+                },
+            )
+    return None
+
+
+def campaign_await_error(record: CampaignRecord) -> OperationError | None:
+    recovery = campaign_recovery_error(record)
+    if recovery is not None:
+        return recovery
+    if any(
+        item.submission_state
+        in {CampaignSubmissionState.FAILED, CampaignSubmissionState.NOT_ATTEMPTED}
+        for item in record.launches
+    ):
+        return OperationError(
+            "CAMPAIGN_SUBMISSION_FAILED",
+            f"Some launches did not submit; use rundr wait {record.id} to observe the campaign",
+            {"campaign_id": str(record.id)},
+        )
+    return None
+
+
 def campaign_submit_operation(
     plan: CampaignPlanValue,
     *,
@@ -686,15 +748,9 @@ def campaign_submit_operation(
     """Durably submit every child Run according to the campaign failure policy."""
     if type(plan) is not CampaignPlanValue:
         raise TypeError("campaign_submit_operation plan must be a CampaignPlanValue")
-    if confirm_tasks is not None and confirm_tasks != plan.total_tasks:
-        return OperationResult.failure(
-            "submit",
-            OperationError(
-                "CAMPAIGN_TASK_CONFIRMATION_MISMATCH",
-                f"Campaign requires --confirm-tasks {plan.total_tasks}",
-                {"expected": plan.total_tasks, "actual": confirm_tasks},
-            ),
-        )
+    confirmation_error = _confirmation_error(plan, confirm_tasks)
+    if confirmation_error is not None:
+        return OperationResult.failure("submit", confirmation_error)
     campaign_id = campaign_id_factory()
     if type(campaign_id) is not CampaignId:
         raise TypeError("Campaign ID factory must return a CampaignId")
@@ -703,126 +759,131 @@ def campaign_submit_operation(
         raise TypeError("Campaign clock must return a timezone-aware datetime")
     data_dir = plan.launches[0].inputs.data_dir
     store = JsonCampaignStore(data_dir)
-    resolved_source = (
-        _persist_resolved_campaign(plan, campaign_id, data_dir)
-        if plan.placement is not None
-        else plan.definition.source
-    )
-    record = CampaignRecord(
-        2 if plan.placement is not None else 1,
-        framework_version or version("rundra"),
-        campaign_id,
-        plan.name,
-        resolved_source,
-        plan.experiment_source,
-        created_at,
-        plan.on_submit_failure,
-        plan.definition.allow_duplicate_tasks,
-        tuple(
-            CampaignLaunchRecord(
-                launch.name,
-                RunId.new(),
-                launch.target,
-                launch.task_count,
-                launch.destination,
-            )
-            for launch in plan.launches
-        ),
-        placement=plan.placement,
-    )
-    active_submitter = submitter or (
-        lambda launch, run_id, confirmed: _submit_campaign_child(
-            plan.experiment_source, launch, run_id, confirmed
-        )
-    )
-    active_canceller = canceller or _cancel_campaign_child
     try:
-        store.create(record)
-        failures: list[tuple[str, OperationError]] = []
-        cancellation_failures: list[str] = []
-        for index, launch in enumerate(plan.launches):
-            child = record.launches[index]
-            record = _update_campaign_launch(
-                store, record, index, CampaignSubmissionState.SUBMITTING
+        with store.lifecycle_lock(campaign_id):
+            resolved_source = (
+                _persist_resolved_campaign(plan, campaign_id, data_dir)
+                if plan.placement is not None
+                else plan.definition.source
             )
-            result = active_submitter(
-                launch,
-                child.run_id,
-                launch.task_count if confirm_tasks is not None else None,
-            )
-            if result.ok:
-                assert result.value is not None
-                if result.value != child.run_id:
-                    raise RunStoreError(
-                        f"Campaign child {launch.name} returned Run {result.value}, "
-                        f"expected {child.run_id}"
+            record = CampaignRecord(
+                2 if plan.placement is not None else 1,
+                framework_version or version("rundra"),
+                campaign_id,
+                plan.name,
+                resolved_source,
+                plan.experiment_source,
+                created_at,
+                plan.on_submit_failure,
+                plan.definition.allow_duplicate_tasks,
+                tuple(
+                    CampaignLaunchRecord(
+                        launch.name,
+                        RunId.new(),
+                        launch.target,
+                        launch.task_count,
+                        launch.destination,
                     )
-                record = _update_campaign_launch(
-                    store, record, index, CampaignSubmissionState.SUBMITTED
-                )
-                continue
-            assert result.error is not None
-            unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
-            state = (
-                CampaignSubmissionState.UNKNOWN
-                if unknown
-                else CampaignSubmissionState.FAILED
+                    for launch in plan.launches
+                ),
+                placement=plan.placement,
             )
-            record = _update_campaign_launch(store, record, index, state)
-            failures.append((launch.name, result.error))
-            if unknown:
+            active_submitter = submitter or (
+                lambda launch, run_id, confirmed: _submit_campaign_child(
+                    plan.experiment_source, launch, run_id, confirmed
+                )
+            )
+            active_canceller = canceller or _cancel_campaign_child
+            _save_campaign_identity(plan, campaign_id, data_dir)
+            store.create(record)
+            failures: list[tuple[str, OperationError]] = []
+            cancellation_failures: list[str] = []
+            for index, launch in enumerate(plan.launches):
+                child = record.launches[index]
+                record = _update_campaign_launch(
+                    store, record, index, CampaignSubmissionState.SUBMITTING
+                )
+                result = active_submitter(
+                    launch,
+                    child.run_id,
+                    launch.task_count if confirm_tasks is not None else None,
+                )
+                if result.ok:
+                    assert result.value is not None
+                    if result.value != child.run_id:
+                        raise RunStoreError(
+                            f"Campaign child {launch.name} returned Run {result.value}, "
+                            f"expected {child.run_id}"
+                        )
+                    record = _update_campaign_launch(
+                        store, record, index, CampaignSubmissionState.SUBMITTED
+                    )
+                    continue
+                assert result.error is not None
+                unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
+                state = (
+                    CampaignSubmissionState.UNKNOWN
+                    if unknown
+                    else CampaignSubmissionState.FAILED
+                )
+                record = _update_campaign_launch(store, record, index, state)
+                failures.append((launch.name, result.error))
+                if unknown:
+                    return OperationResult.failure(
+                        "submit",
+                        _campaign_submission_error(
+                            "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
+                            record,
+                            launch.name,
+                            child.run_id,
+                            result.error,
+                        ),
+                    )
+                if plan.on_submit_failure is CampaignFailurePolicy.CONTINUE:
+                    continue
+                if plan.on_submit_failure is CampaignFailurePolicy.CANCEL:
+                    for prior_index in range(index):
+                        prior = record.launches[prior_index]
+                        if (
+                            prior.submission_state
+                            is not CampaignSubmissionState.SUBMITTED
+                        ):
+                            continue
+                        cancelled = active_canceller(prior.run_id, data_dir)
+                        if cancelled.ok:
+                            record = _update_campaign_launch(
+                                store,
+                                record,
+                                prior_index,
+                                CampaignSubmissionState.CANCELLED,
+                            )
+                        else:
+                            cancellation_failures.append(str(prior.run_id))
+                record = _mark_unattempted(store, record, index + 1)
+                break
+            finished_at = clock()
+            updated = replace(record, submitted_at=finished_at)
+            store.update(updated, expected=record)
+            record = updated
+            if failures:
+                launch_name, error = failures[0]
+                details: dict[str, str | int | bool | tuple[str | int, ...]] = {
+                    "campaign_id": str(record.id),
+                    "launch": launch_name,
+                    "failed_launches": tuple(name for name, _ in failures),
+                }
+                if cancellation_failures:
+                    details["cancellation_failures"] = tuple(cancellation_failures)
                 return OperationResult.failure(
                     "submit",
-                    _campaign_submission_error(
-                        "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
-                        record,
-                        launch.name,
-                        child.run_id,
-                        result.error,
+                    OperationError(
+                        "CAMPAIGN_SUBMISSION_FAILED",
+                        f"Campaign {record.id} submission failed at launch '{launch_name}': {error.message}",
+                        details,
                     ),
                 )
-            if plan.on_submit_failure is CampaignFailurePolicy.CONTINUE:
-                continue
-            if plan.on_submit_failure is CampaignFailurePolicy.CANCEL:
-                for prior_index in range(index):
-                    prior = record.launches[prior_index]
-                    if prior.submission_state is not CampaignSubmissionState.SUBMITTED:
-                        continue
-                    cancelled = active_canceller(prior.run_id, data_dir)
-                    if cancelled.ok:
-                        record = _update_campaign_launch(
-                            store,
-                            record,
-                            prior_index,
-                            CampaignSubmissionState.CANCELLED,
-                        )
-                    else:
-                        cancellation_failures.append(str(prior.run_id))
-            record = _mark_unattempted(store, record, index + 1)
-            break
-        finished_at = clock()
-        updated = replace(record, submitted_at=finished_at)
-        store.update(updated, expected=record)
-        record = updated
-        if failures:
-            launch_name, error = failures[0]
-            details: dict[str, str | int | bool | tuple[str | int, ...]] = {
-                "campaign_id": str(record.id),
-                "launch": launch_name,
-                "failed_launches": tuple(name for name, _ in failures),
-            }
-            if cancellation_failures:
-                details["cancellation_failures"] = tuple(cancellation_failures)
-            return OperationResult.failure(
-                "submit",
-                OperationError(
-                    "CAMPAIGN_SUBMISSION_FAILED",
-                    f"Campaign {record.id} submission failed at launch '{launch_name}': {error.message}",
-                    details,
-                ),
-            )
-        return OperationResult.success("submit", CampaignSubmitValue(record))
-    except RunStoreError as error:
+            return OperationResult.success("submit", CampaignSubmitValue(record))
+    except (OSError, RunStoreError) as error:
         return OperationResult.failure(
             "submit", OperationError("CAMPAIGN_STORE_ERROR", str(error))
         )
@@ -841,15 +902,9 @@ def campaign_resume_operation(
     """Recover one uncertain child, then continue an interrupted campaign."""
     if type(plan) is not CampaignPlanValue or type(campaign_id) is not CampaignId:
         raise TypeError("campaign_resume_operation requires a plan and CampaignId")
-    if confirm_tasks is not None and confirm_tasks != plan.total_tasks:
-        return OperationResult.failure(
-            "resume",
-            OperationError(
-                "CAMPAIGN_TASK_CONFIRMATION_MISMATCH",
-                f"Campaign requires --confirm-tasks {plan.total_tasks}",
-                {"expected": plan.total_tasks, "actual": confirm_tasks},
-            ),
-        )
+    confirmation_error = _confirmation_error(plan, confirm_tasks)
+    if confirmation_error is not None:
+        return OperationResult.failure("resume", confirmation_error)
     data_dir = plan.launches[0].inputs.data_dir
     store = JsonCampaignStore(data_dir)
     active_submitter = submitter or (
@@ -860,50 +915,154 @@ def campaign_resume_operation(
     active_canceller = canceller or _cancel_campaign_child
     active_resumer = resumer or _resume_campaign_child
     try:
-        record = store.load(campaign_id)
-        mismatch = _campaign_plan_mismatch(record, plan, data_dir)
-        if mismatch is not None:
-            return OperationResult.failure("resume", mismatch)
-        uncertain = tuple(
-            index
-            for index, launch in enumerate(record.launches)
-            if launch.submission_state
-            in {CampaignSubmissionState.SUBMITTING, CampaignSubmissionState.UNKNOWN}
-        )
-        if len(uncertain) > 1:
-            raise RunStoreError(
-                f"Campaign {record.id} has multiple uncertain child submissions"
+        with store.lifecycle_lock(campaign_id):
+            record = store.load(campaign_id)
+            mismatch = _campaign_plan_mismatch(record, plan, data_dir)
+            if mismatch is not None:
+                return OperationResult.failure("resume", mismatch)
+            uncertain = tuple(
+                index
+                for index, launch in enumerate(record.launches)
+                if launch.submission_state
+                in {CampaignSubmissionState.SUBMITTING, CampaignSubmissionState.UNKNOWN}
             )
-        if uncertain:
-            index = uncertain[0]
-            child = record.launches[index]
-            recovered = active_resumer(child.run_id, data_dir)
-            if not recovered.ok:
-                assert recovered.error is not None
+            if len(uncertain) > 1:
+                raise RunStoreError(
+                    f"Campaign {record.id} has multiple uncertain child submissions"
+                )
+            if uncertain:
+                index = uncertain[0]
+                child = record.launches[index]
+                recovered = active_resumer(child.run_id, data_dir)
+                if not recovered.ok:
+                    assert recovered.error is not None
+                    return OperationResult.failure(
+                        "resume",
+                        _campaign_submission_error(
+                            "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
+                            record,
+                            child.name,
+                            child.run_id,
+                            recovered.error,
+                        ),
+                    )
+                assert recovered.value is not None
+                if recovered.value.run_id != child.run_id:
+                    raise RunStoreError(
+                        f"Campaign recovery returned Run {recovered.value.run_id}, "
+                        f"expected {child.run_id}"
+                    )
+                recovered_state = (
+                    CampaignSubmissionState.SUBMITTED
+                    if recovered.value.submitted
+                    else CampaignSubmissionState.FAILED
+                )
+                record = _update_campaign_launch(store, record, index, recovered_state)
+                if not recovered.value.submitted:
+                    record, recovery_cancellation_failures = (
+                        _apply_campaign_failure_policy(
+                            plan,
+                            store,
+                            record,
+                            index,
+                            data_dir,
+                            active_canceller,
+                        )
+                    )
+                    if plan.on_submit_failure is not CampaignFailurePolicy.CONTINUE:
+                        return OperationResult.failure(
+                            "resume",
+                            OperationError(
+                                "CAMPAIGN_SUBMISSION_FAILED",
+                                f"Campaign {record.id} child Run {child.run_id} was not submitted",
+                                {
+                                    "campaign_id": str(record.id),
+                                    "launch": child.name,
+                                    "run_id": str(child.run_id),
+                                    "cancellation_failures": tuple(
+                                        recovery_cancellation_failures
+                                    ),
+                                },
+                            ),
+                        )
+            prior_failures = [
+                index
+                for index, item in enumerate(record.launches)
+                if item.submission_state is CampaignSubmissionState.FAILED
+            ]
+            if (
+                prior_failures
+                and record.on_submit_failure is not CampaignFailurePolicy.CONTINUE
+            ):
+                index = prior_failures[0]
+                record, failed_cancellations = _apply_campaign_failure_policy(
+                    plan, store, record, index, data_dir, active_canceller
+                )
                 return OperationResult.failure(
                     "resume",
-                    _campaign_submission_error(
-                        "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
-                        record,
-                        child.name,
-                        child.run_id,
-                        recovered.error,
+                    OperationError(
+                        "CAMPAIGN_SUBMISSION_FAILED",
+                        f"Campaign {record.id} stopped at launch '{record.launches[index].name}'",
+                        {
+                            "campaign_id": str(record.id),
+                            "cancellation_failures": failed_cancellations,
+                        },
                     ),
                 )
-            assert recovered.value is not None
-            if recovered.value.run_id != child.run_id:
-                raise RunStoreError(
-                    f"Campaign recovery returned Run {recovered.value.run_id}, "
-                    f"expected {child.run_id}"
+            failures: list[tuple[str, OperationError]] = [
+                (
+                    record.launches[i].name,
+                    OperationError("SUBMISSION_FAILED", "Previously rejected"),
                 )
-            recovered_state = (
-                CampaignSubmissionState.SUBMITTED
-                if recovered.value.submitted
-                else CampaignSubmissionState.FAILED
-            )
-            record = _update_campaign_launch(store, record, index, recovered_state)
-            if not recovered.value.submitted:
-                record, recovery_cancellation_failures = _apply_campaign_failure_policy(
+                for i in prior_failures
+            ]
+            cancellation_failures: list[str] = []
+            for index, launch in enumerate(plan.launches):
+                child = record.launches[index]
+                if child.submission_state is not CampaignSubmissionState.PENDING:
+                    continue
+                record = _update_campaign_launch(
+                    store, record, index, CampaignSubmissionState.SUBMITTING
+                )
+                result = active_submitter(
+                    launch,
+                    child.run_id,
+                    launch.task_count if confirm_tasks is not None else None,
+                )
+                if result.ok:
+                    if result.value != child.run_id:
+                        raise RunStoreError(
+                            f"Unexpected child ID for launch {child.name}"
+                        )
+                    record = _update_campaign_launch(
+                        store, record, index, CampaignSubmissionState.SUBMITTED
+                    )
+                    continue
+                assert result.error is not None
+                unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
+                record = _update_campaign_launch(
+                    store,
+                    record,
+                    index,
+                    (
+                        CampaignSubmissionState.UNKNOWN
+                        if unknown
+                        else CampaignSubmissionState.FAILED
+                    ),
+                )
+                if unknown:
+                    return OperationResult.failure(
+                        "resume",
+                        _campaign_submission_error(
+                            "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
+                            record,
+                            launch.name,
+                            child.run_id,
+                            result.error,
+                        ),
+                    )
+                failures.append((launch.name, result.error))
+                record, policy_cancellation_failures = _apply_campaign_failure_policy(
                     plan,
                     store,
                     record,
@@ -911,100 +1070,29 @@ def campaign_resume_operation(
                     data_dir,
                     active_canceller,
                 )
+                cancellation_failures.extend(policy_cancellation_failures)
                 if plan.on_submit_failure is not CampaignFailurePolicy.CONTINUE:
-                    return OperationResult.failure(
-                        "resume",
-                        OperationError(
-                            "CAMPAIGN_SUBMISSION_FAILED",
-                            f"Campaign {record.id} child Run {child.run_id} was not submitted",
-                            {
-                                "campaign_id": str(record.id),
-                                "launch": child.name,
-                                "run_id": str(child.run_id),
-                                "cancellation_failures": tuple(
-                                    recovery_cancellation_failures
-                                ),
-                            },
-                        ),
-                    )
-        failures: list[tuple[str, OperationError]] = []
-        cancellation_failures: list[str] = []
-        for index, launch in enumerate(plan.launches):
-            child = record.launches[index]
-            if child.submission_state not in {
-                CampaignSubmissionState.PENDING,
-                CampaignSubmissionState.NOT_ATTEMPTED,
-            }:
-                continue
-            record = _update_campaign_launch(
-                store, record, index, CampaignSubmissionState.SUBMITTING
-            )
-            result = active_submitter(
-                launch,
-                child.run_id,
-                launch.task_count if confirm_tasks is not None else None,
-            )
-            if result.ok:
-                assert result.value == child.run_id
-                record = _update_campaign_launch(
-                    store, record, index, CampaignSubmissionState.SUBMITTED
-                )
-                continue
-            assert result.error is not None
-            unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
-            record = _update_campaign_launch(
-                store,
-                record,
-                index,
-                (
-                    CampaignSubmissionState.UNKNOWN
-                    if unknown
-                    else CampaignSubmissionState.FAILED
-                ),
-            )
-            if unknown:
+                    break
+            updated = replace(record, submitted_at=record.submitted_at or clock())
+            store.update(updated, expected=record)
+            record = updated
+            if failures:
+                launch_name, error = failures[0]
                 return OperationResult.failure(
                     "resume",
-                    _campaign_submission_error(
-                        "CAMPAIGN_SUBMISSION_OUTCOME_UNKNOWN",
-                        record,
-                        launch.name,
-                        child.run_id,
-                        result.error,
+                    OperationError(
+                        "CAMPAIGN_SUBMISSION_FAILED",
+                        f"Campaign {record.id} submission failed at launch '{launch_name}': {error.message}",
+                        {
+                            "campaign_id": str(record.id),
+                            "launch": launch_name,
+                            "failed_launches": tuple(name for name, _ in failures),
+                            "cancellation_failures": tuple(cancellation_failures),
+                        },
                     ),
                 )
-            failures.append((launch.name, result.error))
-            record, policy_cancellation_failures = _apply_campaign_failure_policy(
-                plan,
-                store,
-                record,
-                index,
-                data_dir,
-                active_canceller,
-            )
-            cancellation_failures.extend(policy_cancellation_failures)
-            if plan.on_submit_failure is not CampaignFailurePolicy.CONTINUE:
-                break
-        updated = replace(record, submitted_at=clock())
-        store.update(updated, expected=record)
-        record = updated
-        if failures:
-            launch_name, error = failures[0]
-            return OperationResult.failure(
-                "resume",
-                OperationError(
-                    "CAMPAIGN_SUBMISSION_FAILED",
-                    f"Campaign {record.id} submission failed at launch '{launch_name}': {error.message}",
-                    {
-                        "campaign_id": str(record.id),
-                        "launch": launch_name,
-                        "failed_launches": tuple(name for name, _ in failures),
-                        "cancellation_failures": tuple(cancellation_failures),
-                    },
-                ),
-            )
-        return OperationResult.success("resume", CampaignSubmitValue(record))
-    except RunStoreError as error:
+            return OperationResult.success("resume", CampaignSubmitValue(record))
+    except (OSError, RunStoreError) as error:
         return OperationResult.failure(
             "resume", OperationError("CAMPAIGN_STORE_ERROR", str(error))
         )
@@ -1085,19 +1173,69 @@ def campaign_wait_operation(
     poll_interval: float = 2.0,
     sleeper: Callable[[float], None] = sleep,
     monotonic_clock: Callable[[], float] = monotonic,
+    query_failure_limit: int = _DEFAULT_QUERY_FAILURE_LIMIT,
 ) -> OperationResult[CampaignWaitValue]:
-    if timeout is not None and timeout < 0:
+    if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
         return OperationResult.failure(
-            "wait", OperationError("INVALID_TIMEOUT", "Timeout must be non-negative")
+            "wait",
+            OperationError(
+                "INVALID_TIMEOUT", "Timeout must be finite and non-negative"
+            ),
+        )
+    if not math.isfinite(poll_interval) or poll_interval <= 0:
+        return OperationResult.failure(
+            "wait",
+            OperationError("INVALID_POLL_INTERVAL", "Poll interval must be positive"),
+        )
+    if type(query_failure_limit) is not int or query_failure_limit < 1:
+        return OperationResult.failure(
+            "wait",
+            OperationError(
+                "INVALID_QUERY_FAILURE_LIMIT", "Query failure limit must be positive"
+            ),
         )
     started = monotonic_clock()
+    failures = 0
     while True:
         result = campaign_status_operation(campaign_id, data_dir, summary=True)
+        elapsed = max(0.0, float(monotonic_clock() - started))
         if not result.ok:
             assert result.error is not None
-            return OperationResult.failure("wait", result.error)
+            error = result.error
+            if (
+                error.details.get("retryable") is not True
+                and error.code != "RUN_STORE_CONFLICT"
+            ):
+                return OperationResult.failure("wait", error)
+            failures += 1
+            if failures >= query_failure_limit or (
+                timeout is not None and elapsed >= timeout
+            ):
+                return OperationResult.failure(
+                    "wait",
+                    OperationError(
+                        error.code,
+                        f"Campaign {campaign_id} refresh failed {failures} consecutive times; "
+                        f"no Runs were cancelled. Last failure: {error.message}",
+                        {
+                            **error.details,
+                            "campaign_id": str(campaign_id),
+                            "consecutive_failures": failures,
+                            "query_failure_limit": query_failure_limit,
+                        },
+                    ),
+                )
+            sleeper(
+                poll_interval
+                if timeout is None
+                else min(poll_interval, timeout - elapsed)
+            )
+            continue
+        failures = 0
         assert result.value is not None
-        elapsed = float(monotonic_clock() - started)
+        recovery = campaign_recovery_error(result.value.record)
+        if recovery is not None:
+            return OperationResult.failure("wait", recovery)
         if result.value.terminal:
             return OperationResult.success(
                 "wait", CampaignWaitValue(result.value, False, elapsed)
@@ -1132,8 +1270,20 @@ def campaign_fetch_operation(
     run_store = JsonRunStore(data_dir)
     task_store = SqliteTaskStore(data_dir)
     selected_tasks: dict[str, list[str]] = {}
+    observable = {
+        launch.name: launch
+        for launch in record.launches
+        if launch.submission_state
+        in {CampaignSubmissionState.SUBMITTED, CampaignSubmissionState.CANCELLED}
+    }
+    if tasks is not None and not tasks:
+        return OperationResult.failure(
+            "fetch",
+            OperationError("TASK_REQUIRED", "Select at least one campaign Task"),
+        )
     for selector in tasks or ():
-        if "/" not in selector:
+        launch_name, separator, task = selector.partition("/")
+        if not separator or not launch_name or not task:
             return OperationResult.failure(
                 "fetch",
                 OperationError(
@@ -1142,13 +1292,41 @@ def campaign_fetch_operation(
                     {"selector": selector},
                 ),
             )
-        launch_name, task = selector.split("/", 1)
-        selected_tasks.setdefault(launch_name, []).append(task)
-    for launch in record.launches:
-        if launch.submission_state not in {
-            CampaignSubmissionState.SUBMITTED,
-            CampaignSubmissionState.CANCELLED,
-        }:
+        child = observable.get(launch_name)
+        if child is None:
+            return OperationResult.failure(
+                "fetch",
+                OperationError(
+                    "CAMPAIGN_LAUNCH_NOT_FOUND",
+                    "Select a submitted campaign launch",
+                    {"launch": launch_name},
+                ),
+            )
+        try:
+            task_id = TaskId.from_ordinal(int(task)) if task.isdigit() else TaskId(task)
+        except (TypeError, ValueError) as error:
+            return OperationResult.failure(
+                "fetch", OperationError("INVALID_TASK_ID", str(error))
+            )
+        if int(task_id.value.removeprefix("task_")) >= child.task_count:
+            return OperationResult.failure(
+                "fetch",
+                OperationError(
+                    "TASK_NOT_FOUND",
+                    f"Task {task_id} is outside launch '{launch_name}'",
+                ),
+            )
+        selected = selected_tasks.setdefault(launch_name, [])
+        if str(task_id) in selected:
+            return OperationResult.failure(
+                "fetch",
+                OperationError(
+                    "DUPLICATE_TASK", f"Duplicate campaign Task {launch_name}/{task_id}"
+                ),
+            )
+        selected.append(str(task_id))
+    for launch in observable.values():
+        if selected_tasks and launch.name not in selected_tasks:
             continue
         child_destination = (
             None if destination is None else (destination / launch.name).resolve()
@@ -1184,29 +1362,44 @@ def campaign_cancel_operation(
 ) -> OperationResult[CampaignCancelValue]:
     campaign_store = JsonCampaignStore(data_dir)
     try:
-        record = campaign_store.load(campaign_id)
-    except RunStoreError as error:
+        with campaign_store.lifecycle_lock(campaign_id):
+            record = campaign_store.load(campaign_id)
+            recovery = campaign_recovery_error(record)
+            if recovery is not None:
+                return OperationResult.failure("cancel", recovery)
+            cancelled: list[RunId] = []
+            failures: list[str] = []
+            current = record
+            for index, launch in enumerate(record.launches):
+                if launch.submission_state is not CampaignSubmissionState.SUBMITTED:
+                    continue
+                result = _cancel_campaign_child(launch.run_id, data_dir)
+                if not result.ok:
+                    failures.append(str(launch.run_id))
+                    continue
+                current = _update_campaign_launch(
+                    campaign_store, current, index, CampaignSubmissionState.CANCELLED
+                )
+                cancelled.append(launch.run_id)
+            if failures:
+                return OperationResult.failure(
+                    "cancel",
+                    OperationError(
+                        "CAMPAIGN_CANCELLATION_FAILED",
+                        "Could not cancel all campaign children",
+                        {
+                            "campaign_id": str(campaign_id),
+                            "failed_run_ids": tuple(failures),
+                        },
+                    ),
+                )
+            return OperationResult.success(
+                "cancel", CampaignCancelValue(current, tuple(cancelled))
+            )
+    except (OSError, RunStoreError) as error:
         return OperationResult.failure(
             "cancel", OperationError("CAMPAIGN_STORE_ERROR", str(error))
         )
-    cancelled: list[RunId] = []
-    current = record
-    for index, launch in enumerate(record.launches):
-        if launch.submission_state is not CampaignSubmissionState.SUBMITTED:
-            continue
-        result = _cancel_campaign_child(launch.run_id, data_dir)
-        if not result.ok:
-            assert result.error is not None
-            return OperationResult.failure(
-                "cancel", _launch_error(launch.name, result.error)
-            )
-        current = _update_campaign_launch(
-            campaign_store, current, index, CampaignSubmissionState.CANCELLED
-        )
-        cancelled.append(launch.run_id)
-    return OperationResult.success(
-        "cancel", CampaignCancelValue(current, tuple(cancelled))
-    )
 
 
 def campaign_tasks_operation(
@@ -1226,20 +1419,23 @@ def campaign_tasks_operation(
         return OperationResult.failure(
             "tasks", OperationError("CAMPAIGN_STORE_ERROR", str(error))
         )
-    total = sum(item.task_count for item in record.launches)
+    observable = {CampaignSubmissionState.SUBMITTED, CampaignSubmissionState.CANCELLED}
+    total = sum(
+        item.task_count
+        for item in record.launches
+        if item.submission_state in observable
+    )
     stop = min(total, offset + limit)
     cursor = 0
     items: list[CampaignTaskValue] = []
-    observable = {
-        CampaignSubmissionState.SUBMITTED,
-        CampaignSubmissionState.CANCELLED,
-    }
     for launch in record.launches:
+        if launch.submission_state not in observable:
+            continue
         launch_stop = cursor + launch.task_count
         child_start = max(0, offset - cursor)
         child_stop = min(launch.task_count, stop - cursor)
         cursor = launch_stop
-        if child_start >= child_stop or launch.submission_state not in observable:
+        if child_start >= child_stop:
             continue
         result = tasks_operation(
             str(launch.run_id),
@@ -1405,43 +1601,46 @@ def campaign_purge_operation(
         )
     campaign_store = JsonCampaignStore(data_dir)
     try:
-        record = campaign_store.load(campaign_id)
-    except RunStoreError as error:
+        with campaign_store.lifecycle_lock(campaign_id):
+            record = campaign_store.load(campaign_id)
+            recovery = campaign_recovery_error(record)
+            if recovery is not None:
+                return OperationResult.failure("purge", recovery)
+            children: list[tuple[str, PurgeValue]] = []
+            # Do not delete the first child's outputs before checking the last.
+            for preview in (True,) if dry_run else (True, False):
+                children.clear()
+                for launch in record.launches:
+                    if launch.submission_state not in {
+                        CampaignSubmissionState.SUBMITTED,
+                        CampaignSubmissionState.CANCELLED,
+                    }:
+                        continue
+                    result = purge_operation(
+                        str(launch.run_id),
+                        JsonRunStore(data_dir),
+                        PurgeReceiptStore(data_dir),
+                        workspace=workspace,
+                        confirm=str(launch.run_id),
+                        dry_run=preview,
+                    )
+                    if not result.ok:
+                        assert result.error is not None
+                        return OperationResult.failure(
+                            "purge", _launch_error(launch.name, result.error)
+                        )
+                    assert isinstance(result.value, PurgeValue)
+                    children.append((launch.name, result.value))
+            if not dry_run:
+                campaign_store.delete(campaign_id)
+            return OperationResult.success(
+                "purge",
+                CampaignPurgeValue(record, tuple(children), dry_run, not dry_run),
+            )
+    except (OSError, RunStoreError) as error:
         return OperationResult.failure(
             "purge", OperationError("CAMPAIGN_STORE_ERROR", str(error))
         )
-    children: list[tuple[str, PurgeValue]] = []
-    for launch in record.launches:
-        if launch.submission_state not in {
-            CampaignSubmissionState.SUBMITTED,
-            CampaignSubmissionState.CANCELLED,
-        }:
-            continue
-        result = purge_operation(
-            str(launch.run_id),
-            JsonRunStore(data_dir),
-            PurgeReceiptStore(data_dir),
-            workspace=workspace,
-            confirm=str(launch.run_id),
-            dry_run=dry_run,
-        )
-        if not result.ok:
-            assert result.error is not None
-            return OperationResult.failure(
-                "purge", _launch_error(launch.name, result.error)
-            )
-        assert isinstance(result.value, PurgeValue)
-        children.append((launch.name, result.value))
-    if not dry_run:
-        try:
-            campaign_store.delete(campaign_id)
-        except RunStoreError as error:
-            return OperationResult.failure(
-                "purge", OperationError("CAMPAIGN_STORE_ERROR", str(error))
-            )
-    return OperationResult.success(
-        "purge", CampaignPurgeValue(record, tuple(children), dry_run, not dry_run)
-    )
 
 
 def campaign_list_operation(
@@ -1594,6 +1793,55 @@ def _cache_root(storage: PreparationStorageConfig) -> Path | None:
     return None if storage.cache_root is None else Path(str(storage.cache_root))
 
 
+def _campaign_identity(plan: CampaignPlanValue) -> str:
+    """Bind the resolved assignments, not just child names and Task counts."""
+    launches = []
+    for item in plan.launches:
+        inputs = item.inputs
+        target = item.plan.plan.target
+        sweep = inputs.sweep or load_sweep_config(inputs.config)
+        launches.append(
+            {
+                "name": item.name,
+                "seeds": _seed_bounds(inputs),
+                "config": str(inputs.config),
+                "configs": [row.sha256 for row in sweep.configs],
+                "source_root": str(inputs.source_root),
+                "destination": str(inputs.destination),
+                "target": item.target,
+                "workspace": str(target.workspace),
+                "transport": target.transport.kind,
+                "host": target.transport.options.get("host"),
+                "scheduler": target.scheduler.kind,
+                "workers": inputs.workers,
+                "slots": inputs.task_slots_per_worker,
+                "fetch_mode": inputs.resolution.values.fetch_mode,
+            }
+        )
+    identity = {
+        "experiment": hashlib.sha256(plan.experiment_source.read_bytes()).hexdigest(),
+        "launches": launches,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _save_campaign_identity(
+    plan: CampaignPlanValue, campaign_id: CampaignId, data_dir: Path
+) -> None:
+    root = data_dir / "campaign-plans"
+    root.mkdir(parents=True, exist_ok=True)
+    identity = _campaign_identity(plan)
+    with (root / f"{campaign_id}.sha256").open("x", encoding="ascii") as stream:
+        stream.write(identity + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _persist_resolved_campaign(
     plan: CampaignPlanValue, campaign_id: CampaignId, data_dir: Path
 ) -> Path:
@@ -1612,6 +1860,8 @@ def _persist_resolved_campaign(
             "destination": str(inputs.destination),
             "seeds": f"{start}:{stop}",
         }
+        if inputs.resolution.profile is not None:
+            item["profile"] = inputs.resolution.profile
         if inputs.workers is not None:
             item["workers"] = inputs.workers
         if inputs.task_slots_per_worker is not None:
@@ -1645,7 +1895,7 @@ def _persist_resolved_campaign(
         stream.flush()
         os.fsync(stream.fileno())
     try:
-        os.replace(temporary, destination)
+        os.link(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
     descriptor = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -1725,7 +1975,9 @@ def _resume_campaign_child(
         assert result.error is not None
         return OperationResult.failure("resume", result.error)
     assert result.value is not None
-    submitted = result.value.record.run.state not in {
+    submitted = bool(
+        result.value.record.scheduler_job_ids
+    ) or result.value.record.run.state not in {
         ExecutionState.FAILED,
         ExecutionState.CANCELLED,
     }
@@ -1797,9 +2049,20 @@ def _campaign_plan_mismatch(
         (item.name, item.target, item.task_count, str(item.destination))
         for item in plan.launches
     )
+    identity_file = data_dir / "campaign-plans" / f"{record.id}.sha256"
+    # Historical records predate the sidecar. Retain their structural checks.
+    identity_matches = not identity_file.exists() or identity_file.read_text(
+        encoding="ascii"
+    ).strip() == _campaign_identity(plan)
     if (
-        record.name == plan.name
-        and record.source == plan.definition.source
+        identity_matches
+        and record.name == plan.name
+        and record.on_submit_failure == plan.on_submit_failure
+        and record.allow_duplicate_tasks == plan.definition.allow_duplicate_tasks
+        and (
+            record.source == plan.definition.source
+            or (record.placement is not None and record.placement == plan.placement)
+        )
         and record.experiment_source == plan.experiment_source
         and expected == actual
         and all(item.inputs.data_dir == data_dir for item in plan.launches)
