@@ -123,6 +123,21 @@ launches:
     )
     assert "SUCCEEDED" in _matching_strings(waited, "SUCCEEDED")
 
+    selected = tmp_path / "selected"
+    _rundr(
+        "fetch",
+        campaign_id,
+        "--task",
+        "cluster-a/task_000000",
+        "--destination",
+        str(selected),
+        "--mode",
+        "copy",
+        *store_options,
+    )
+    assert not (selected / "cluster-b").exists()
+    assert (selected / "cluster-a/output/task_000000/results/result.json").is_file()
+
     destination = tmp_path / "retrieved"
     _rundr(
         "fetch",
