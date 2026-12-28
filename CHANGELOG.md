@@ -4,6 +4,14 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- Worker pools retain completed Task results, keep delayed scheduler accounting
+  nonterminal, and wait for every worker to finish publishing results. Compact
+  preparation failures close blocked Tasks in SQLite.
+- Requeued Slurm workers seal results left by interrupted attempts without
+  rerunning completed Tasks. Reused rsync destinations no longer contribute
+  stale files to the current fetch's artifact list.
+- Single-slot GPU workers preserve GPU requests. Planning rejects unsupported
+  multi-node and multi-task worker layouts rather than silently shrinking them.
 - Materialized worker pools reconcile Tasks with a start but no finish after
   their Slurm worker exits, preserving any recorded Task outcomes. This clears
   stale `RUNNING` states left by cancelled or failed workers.

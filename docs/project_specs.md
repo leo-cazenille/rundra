@@ -1998,6 +1998,11 @@ The destination must be deterministic or explicitly reported.
 
 Fetching should be idempotent where practical.
 
+When copying with rsync to an existing retrieval tree, inventory only the
+current transfer before merging it into the destination. A pre-existing file
+is not evidence that the remote Run produced it. Never remove unrelated local
+files as part of this merge.
+
 Omitting `--task` fetches every Task. Repeating `--task` selects a subset.
 Per-Task retrieval state is durable, failed transfers may be retried, and a
 Run reports retrieval `SUCCEEDED` only after every Task has succeeded.
@@ -4012,7 +4017,11 @@ therefore depends on parameter-set and worker count rather than logical Task
 count. Compact Slurm workers use immutable attempt-specific journals and shards
 to resume scheduler requeues: durably finished Tasks are skipped, interrupted
 Tasks consume the target's infrastructure retry budget, and attempt numbers are
-persisted in the compact Task sidecar. Compact archive fetch streams verified
+persisted in the compact Task sidecar. When an earlier lane recorded FINISH
+but did not publish its archive and checksum, recover that attempt's archive
+from the journal and retained output directories. Do not duplicate its Tasks
+in the new attempt. Missing retained output fails publication.
+Compact archive fetch streams verified
 shard indexes into one SQLite transaction, validates exact Task coverage and
 durable exit codes, and updates per-Task retrieval without materializing the
 complete TaskSpace.
@@ -4144,6 +4153,11 @@ outcomes from journals completed before the failure. Scheduling details are
 stored in existing RunRecord `scheduler_metadata`; the RunRecord top-level
 schema version does not change.
 
+Worker pools require one node and one scheduler task per logical Task.
+A single-slot worker retains the requested GPU count; concurrent GPU slots
+are unsupported. The planner rejects unsupported layouts rather than replacing
+them with a smaller CPU allocation. Ordinary array resources are unaffected.
+
 Example site policy for eight 40-core Shoal nodes:
 
 ```yaml
@@ -4242,17 +4256,23 @@ Canonical event journals and PID-suffixed temporary summaries may be visible
 at the same time. Reconciliation merges identical Task facts idempotently and
 rejects only malformed identities or contradictory outcomes for the same Task
 attempt. For compact retries, a higher attempt supersedes lower attempts.
-For materialized worker pools, a durable Task finish retains its outcome.
+For both materialized and compact worker pools, a durable Task finish retains
+its outcome. Unknown worker accounting is nonterminal and does not establish
+that a Task journal is missing. A failed or cancelled preparation closes
+blocked compact Tasks in SQLite before closing the JSON Run record.
 A start without a finish cannot keep a Task running after a confirmed terminal
 worker observation. An unfinished Task on a cancelled worker is cancelled
 without inheriting the worker's exit code. For other terminal worker outcomes,
 missing Task completion evidence is recorded as `BUNDLE_JOURNAL_MISSING`.
 
-Before a terminal short-circuit, status derives portable Run state from durable
-materialized Tasks or compact SQLite counts. A complete common Task-native
-state replaces stale aggregate `MIXED`; genuinely different Task-native states
-remain `MIXED`. This repair performs no scheduler submission and preserves
-Task facts as the authority.
+For worker pools, FINISH does not establish that the worker has published its
+results. The Run stays nonterminal until all workers are terminal, including
+when another worker has failed. Then Task and worker outcomes combine with
+FAILED > CANCELLED > SUCCEEDED precedence. The optional scheduler metadata
+field `bundle_worker_state` records aggregate worker evidence. A nonterminal
+pool without confirmed successful worker completion must poll the scheduler
+instead of repairing to success from Task counts alone. Ordinary non-pool
+aggregate repair continues to use durable Task outcomes.
 
 Throughput and ETA are absent until at least 20 Tasks and 10 percent of the Run
 have completed over at least 60 seconds. Estimates are removed when the sample

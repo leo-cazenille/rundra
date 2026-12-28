@@ -879,6 +879,17 @@ dependency, priority, and intentional hold reasons remain pending.
 
 ## Results and provenance
 
+**Task completion and Run completion are different.** A worker can still be
+packing results after its last Task finishes. Even if every Task has finished
+or one worker has failed, wait for the Run to become terminal before fetching
+the complete results or cleaning up. Delayed scheduler accounting is not a
+Task failure. On a Slurm requeue, compact workers recover unpublished archives
+from completed Tasks without running those Tasks again.
+
+When copying with rsync into an existing destination, Rundra lists only files
+received in the current fetch. Other local files remain in place. Use a fresh
+destination per Run if your analysis reads every file in a directory.
+
 Raw outputs remain separate from derived analysis. `fetch` defaults to `auto`:
 when client and target share storage, Rundra can publish a verified reference
 manifest instead of copying a large result tree. Use `--mode copy` when an
