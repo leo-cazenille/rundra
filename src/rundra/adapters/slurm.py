@@ -744,18 +744,16 @@ class SlurmScheduler:
         resources = request.group.units[0].resources
         if any(unit.resources != resources for unit in request.group.units[1:]):
             raise SlurmScriptError("Slurm bundled Tasks must use uniform resources")
-        if task_slots > 1 and (
-            resources.nodes != 1 or resources.tasks != 1 or resources.gpus_per_task != 0
-        ):
+        if resources.nodes != 1 or resources.tasks != 1:
+            raise SlurmScriptError("Slurm workers require one-node, one-task resources")
+        if task_slots > 1 and resources.gpus_per_task:
             raise SlurmScriptError(
                 "Concurrent Slurm workers require one-node, one-task, CPU-only "
                 "logical resources"
             )
         derived_worker_resources = replace(
             resources,
-            nodes=1,
             tasks=task_slots,
-            gpus_per_task=0,
             memory_bytes=(
                 resources.memory_bytes * task_slots
                 if resources.memory_bytes is not None
@@ -1840,11 +1838,9 @@ def _render_compact_lane_shard(
         f"      output_root={shlex.quote(str(output_root))}",
         f"      shard_root={shlex.quote(str(shard_root))}",
         '      mkdir -p -- "$shard_root"',
-        (
-            '      shard="$shard_root/${SLURM_ARRAY_JOB_ID}_'
-            "${SLURM_ARRAY_TASK_ID}.lane-${SLURM_PROCID}."
-            'attempt-${attempt}.tar"'
-        ),
+        '      lane="${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}.lane-${SLURM_PROCID}"',
+        "      seal_attempt() (",
+        '      shard="$shard_root/$lane.attempt-$1.tar"',
         '      shard_tmp="${shard}.$$"',
         '      checksum="${shard}.sha256"',
         '      checksum_tmp="${checksum}.$$"',
@@ -1877,7 +1873,7 @@ def _render_compact_lane_shard(
             '"$task_id" "$member" "$size" "${digest%% *}" >> "$index"'
         ),
         "        done",
-        '      done < "$journal_tmp"',
+        '      done < "$2"',
         (
             "      tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner "
             '-cf "$shard_tmp" -C "$output_root" -T "$task_list" '
@@ -1893,6 +1889,33 @@ def _render_compact_lane_shard(
         '      mv -- "$checksum_tmp" "$checksum"',
         '      while IFS= read -r task_id; do rm -rf -- "$output_root/$task_id"; done < "$task_list"',
         '      rm -rf -- "$index_dir"',
+        "      )",
+        # A requeue can occur between FINISH and publication. Rebuild only
+        # unsealed attempts, under their original names, so another restart
+        # neither duplicates coverage nor runs a finished command again.
+        '      for prior in "$status_root/$lane".attempt-*.tsv; do',
+        '        [ -f "$prior" ] || continue',
+        '        [ "$prior" != "$journal" ] || continue',
+        "        previous=${prior##*.attempt-}",
+        "        previous=${previous%.tsv}",
+        '        case "$previous" in ""|*[!0-9]*) exit 76 ;; esac',
+        '        [ "$previous" -lt "$attempt" ] || exit 76',
+        '        archive="$shard_root/$lane.attempt-$previous.tar"',
+        '        if [ -f "$archive" ] && [ -f "$archive.sha256" ]; then',
+        "          continue",
+        "        fi",
+        '        outcomes=$(mktemp "$shard_root/.recover.XXXXXX")',
+        """        awk -F '\\t' -v attempt="$previous" '
+          $1 == "FINISH" {
+            if (NF != 6 || $2 !~ /^task_[0-9]+$/ || $3 != attempt ||
+                $4 !~ /^[0-9]+$/ || $4 > 255 || seen[$2]++) exit 76
+            print $2 "\\t" $4
+          }
+        ' "$prior" > "$outcomes" """,
+        '        if [ -s "$outcomes" ]; then seal_attempt "$previous" "$outcomes"; fi',
+        '        rm -f -- "$outcomes"',
+        "      done",
+        '      seal_attempt "$attempt" "$journal_tmp"',
     )
 
 

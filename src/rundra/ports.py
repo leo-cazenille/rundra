@@ -497,6 +497,12 @@ class CompactSchedulerArrayRequest:
             value = getattr(self, name)
             if type(value) is not int or not 1 <= value <= self.task_space.task_count:
                 raise ValueError(f"Compact scheduler {name} must fit the TaskSpace")
+        if self.resources.nodes != 1 or self.resources.tasks != 1:
+            raise ValueError("Compact workers require one-node, one-task resources")
+        if self.task_slots_per_worker > 1 and self.resources.gpus_per_task:
+            raise ValueError("Compact GPU workers require one Task slot")
+        if self.worker_resources.gpus_per_task != self.resources.gpus_per_task:
+            raise ValueError("Compact worker GPU allocation must match Task resources")
         if self.worker_count * self.task_slots_per_worker > self.task_space.task_count:
             raise ValueError("Compact scheduler capacity exceeds the TaskSpace")
         for name in ("infrastructure_retry_limit", "requeue_limit"):

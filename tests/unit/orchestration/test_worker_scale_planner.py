@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import PurePosixPath
 
@@ -61,6 +62,36 @@ def _spec() -> ExperimentSpec:
             walltime=timedelta(minutes=15),
         ),
     )
+
+
+def _single_slot_plan(resources: ResourceRequest):
+    return create_scalable_plan(
+        replace(_spec(), resources=resources),
+        (ExpandedConfig(ConfigSnapshot(PurePosixPath("config.yaml"), "x: 1\n")),),
+        _target(),
+        seeds=SeedRange(0, 3),
+        policy=_policy(),
+        version=6,
+        workers=1,
+        task_slots_per_worker=1,
+    )
+
+
+def test_single_slot_worker_preserves_gpu_request() -> None:
+    plan = _single_slot_plan(ResourceRequest(cpus_per_task=2, gpus_per_task=1))
+    assert plan.worker_resources is not None
+    assert plan.worker_resources.gpus_per_task == 1
+    assert plan.worker_resources.cpus_per_task == 2
+
+
+@pytest.mark.parametrize(
+    "resources", [ResourceRequest(nodes=2), ResourceRequest(tasks=2)]
+)
+def test_worker_pool_does_not_silently_resize_parallel_tasks(
+    resources: ResourceRequest,
+) -> None:
+    with pytest.raises(PlanningError):
+        _single_slot_plan(resources)
 
 
 def test_v6_explicit_full_scale_reports_exact_worker_resources() -> None:

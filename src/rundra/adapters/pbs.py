@@ -300,18 +300,16 @@ class OpenPBSScheduler:
         resources = request.group.units[0].resources
         if any(unit.resources != resources for unit in request.group.units[1:]):
             raise PBSScriptError("OpenPBS bundled Tasks must use uniform resources")
-        if task_slots > 1 and (
-            resources.nodes != 1 or resources.tasks != 1 or resources.gpus_per_task != 0
-        ):
+        if resources.nodes != 1 or resources.tasks != 1:
+            raise PBSScriptError("OpenPBS workers require one-node, one-task resources")
+        if task_slots > 1 and resources.gpus_per_task:
             raise PBSScriptError(
                 "Concurrent OpenPBS workers require one-node, one-task, CPU-only "
                 "logical resources"
             )
         derived_worker_resources = replace(
             resources,
-            nodes=1,
             tasks=task_slots,
-            gpus_per_task=0,
             memory_bytes=(
                 resources.memory_bytes * task_slots
                 if resources.memory_bytes is not None

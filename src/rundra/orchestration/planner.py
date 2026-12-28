@@ -350,25 +350,24 @@ def _worker_resources(
     task_slots_per_worker: int,
     max_lane_depth: int,
 ) -> ResourceRequest:
-    if task_slots_per_worker > 1:
-        if resources.nodes != 1 or resources.tasks != 1:
-            raise PlanningError(
-                code="UNSUPPORTED_WORKER_RESOURCES",
-                message=(
-                    "intra-allocation concurrency requires one-node, one-task "
-                    "logical resources"
-                ),
-            )
-        if resources.gpus_per_task != 0:
-            raise PlanningError(
-                code="UNSUPPORTED_WORKER_RESOURCES",
-                message=("intra-allocation concurrency does not support per-task GPUs"),
-            )
+    if resources.nodes != 1 or resources.tasks != 1:
+        raise PlanningError(
+            code="UNSUPPORTED_WORKER_RESOURCES",
+            message=(
+                "Worker pools require one node and one scheduler task per logical "
+                "Task; use an ordinary array for multi-node or multi-task requests"
+            ),
+        )
+    if task_slots_per_worker > 1 and resources.gpus_per_task:
+        raise PlanningError(
+            code="UNSUPPORTED_WORKER_RESOURCES",
+            message="GPU worker pools require task_slots_per_worker: 1",
+        )
     return ResourceRequest(
         nodes=1,
         tasks=task_slots_per_worker,
         cpus_per_task=resources.cpus_per_task,
-        gpus_per_task=0,
+        gpus_per_task=resources.gpus_per_task,
         memory_bytes=(
             resources.memory_bytes * task_slots_per_worker
             if resources.memory_bytes is not None
