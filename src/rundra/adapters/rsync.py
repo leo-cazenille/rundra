@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath, PurePosixPath
 
@@ -443,6 +444,34 @@ class RsyncStager:
                     "Run workspace is not jointly visible to client and target"
                 )
         self.check()
+        # A destination can hold results from other Runs or earlier partial
+        # fetches. Enumerate only files supplied by this transfer. Never use
+        # rsync --delete: unrelated local files must survive a selective fetch.
+        trees = ("output", "logs", "metadata")
+        if not any((destination / tree).exists() for tree in trees):
+            return self._fetch_copy(request, destination)
+        with tempfile.TemporaryDirectory(
+            prefix=".rundra-fetch-", dir=destination
+        ) as temporary:
+            incoming = Path(temporary)
+            fetched = self._fetch_copy(request, incoming)
+            for source in _regular_files(incoming):
+                target = destination / source.relative_to(incoming)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # --archive may have restored a read-only source directory.
+                source.parent.chmod(source.parent.stat().st_mode | 0o200)
+                source.replace(target)
+            return FetchResult(
+                tuple(
+                    replace(
+                        artifact, path=destination / artifact.path.relative_to(incoming)
+                    )
+                    for artifact in fetched.artifacts
+                )
+            )
+
+    def _fetch_copy(self, request: FetchRequest, destination: Path) -> FetchResult:
+        assert self._host is not None
         output_destination = destination / "output"
         logs_destination = destination / "logs"
         metadata_destination = destination / "metadata"

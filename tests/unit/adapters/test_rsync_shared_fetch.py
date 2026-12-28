@@ -45,6 +45,35 @@ def _workspace(root: Path) -> StagedWorkspace:
     )
 
 
+def test_repeated_copy_only_attributes_files_from_the_latest_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = _workspace(
+        tmp_path / "remote/runs/run_0123456789abcdef0123456789abcdef"
+    )
+    destination = tmp_path / "retrieved"
+    stager = RsyncStager(SharedProbeTransport(), host="cluster")
+    names = iter(("previous.txt", "current.txt"))
+
+    def transfer(argv: tuple[str, ...], *, tree: str) -> None:
+        if tree == "output":
+            directory = Path(argv[-1])
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / next(names)).write_bytes(b"result")
+
+    monkeypatch.setattr(stager, "check", lambda: CapabilityCheck("rsync"))
+    monkeypatch.setattr(stager, "_retrieve", transfer)
+    request = FetchRequest(workspace, ("*.txt",), destination, mode="copy")
+    first = stager.fetch(request)
+    second = stager.fetch(request)
+
+    for result, name in ((first, "previous.txt"), (second, "current.txt")):
+        assert [artifact.path for artifact in result.artifacts] == [
+            destination / "output" / name
+        ]
+        assert Path(result.artifacts[0].path).read_bytes() == b"result"
+
+
 def test_rsync_auto_fetch_uses_verified_shared_reference(tmp_path: Path) -> None:
     workspace = _workspace(
         tmp_path / "shared/runs/run_0123456789abcdef0123456789abcdef"
