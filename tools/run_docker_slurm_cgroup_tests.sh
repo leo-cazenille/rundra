@@ -17,6 +17,9 @@ capture_diagnostics() {
   local exit_code=$?
   if [[ $exit_code -ne 0 ]]; then
     mkdir -p "$diagnostics"
+    if [[ -d $temporary/probes ]]; then
+      cp -R "$temporary/probes" "$diagnostics/" || true
+    fi
     {
       docker info 2>&1 || true
       printf '\n--- compose ps ---\n'
@@ -27,6 +30,7 @@ capture_diagnostics() {
       "${compose[@]}" exec -T controller scontrol show nodes 2>&1 || true
       printf '\n--- jobs ---\n'
       "${compose[@]}" exec -T controller squeue --all 2>&1 || true
+      "${compose[@]}" exec -T controller scontrol show job --oneliner 2>&1 || true
     } >"$diagnostics/docker-slurm-cgroup.log"
     printf 'Docker Slurm cgroup diagnostics: %s\n' "$diagnostics" >&2
   fi
@@ -105,10 +109,6 @@ if [[ $ready != true ]]; then
   exit 1
 fi
 
-"${compose[@]}" exec -T controller \
-  sbatch --wait --parsable --nodes=1 --ntasks=1 --mem=128M --time=00:01:00 \
-  --wrap=/bin/true >/dev/null
-
 port=$("${compose[@]}" port controller 22)
 port=${port##*:}
 ssh_ready=false
@@ -152,83 +152,79 @@ targets:
     workspace: /workspace
 EOF
 
-cp "$fixture/config.yaml" "$temporary/memory-config.yaml"
-printf '\nmemory_pressure: true\n' >>"$temporary/memory-config.yaml"
+# Leave the ordinary scale fixture's smaller per-task request unchanged.
+sed 's/^  memory: .*/  memory: 128MiB/' "$fixture/experiment.yaml" >"$temporary/experiment.yaml"
+grep -qx '  memory: 128MiB' "$temporary/experiment.yaml"
 
-run_json="$temporary/run.json"
-set +e
-uv run rundr run "$fixture/experiment.yaml" \
-  --config "$temporary/memory-config.yaml" \
-  --seed 0 \
-  --target docker-slurm-cgroup \
-  --targets-file "$temporary/targets.yaml" \
-  --source-root "$fixture" \
-  --destination "$temporary/retrieved" \
-  --data-dir "$temporary/records" \
-  --json >"$run_json"
-run_exit=$?
-set -e
-if [[ $run_exit -ne 2 ]]; then
-  printf 'Expected rundr run to exit 2 for an OOM Task, observed %s.\n' "$run_exit" >&2
-  cat "$run_json" >&2
-  exit 1
-fi
+run_probe() {
+  local name=$1 pressure=$2 expected_exit=$3 expected_state=$4 expected_native=$5
+  local probe="$temporary/probes/$name" run_exit=0 run_id job_id state= observation
+  mkdir -p "$probe"
+  cp "$fixture/config.yaml" "$probe/config.yaml"
+  printf '\nmemory_pressure: %s\n' "$pressure" >>"$probe/config.yaml"
+  uv run rundr run "$temporary/experiment.yaml" \
+    --config "$probe/config.yaml" \
+    --seed 0 \
+    --target docker-slurm-cgroup \
+    --targets-file "$temporary/targets.yaml" \
+    --source-root "$fixture" \
+    --destination "$temporary/retrieved-$name" \
+    --data-dir "$temporary/records" \
+    --json >"$probe/run.json" 2>"$probe/run.stderr" || run_exit=$?
 
-read -r run_id job_id run_state task_exit_code < <(python3 - "$run_json" <<'PY'
+  if ! read -r run_id job_id < <(python3 - "$probe/run.json" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as source:
-    payload = json.load(source)
-run = payload["run"]
-task_codes = run.get("task_exit_codes", {})
+    run = json.load(source)["run"]
+print(run["run_id"], run["scheduler_job_ids"][0])
+PY
+  ); then
+    cat "$probe/run.stderr" "$probe/run.json" >&2
+    return 1
+  fi
+
+  # Capture native evidence before any assertion, even for an unexpected timeout.
+  for _ in $(seq 1 90); do
+    observation=$("${compose[@]}" exec -T controller \
+      scontrol show job --oneliner "$job_id" 2>>"$probe/slurm.stderr") || true
+    printf '%s\n' "$observation" >>"$probe/slurm.log"
+    state=$(sed -n 's/.*JobState=\([^ ]*\).*/\1/p' <<<"$observation")
+    case "$state" in
+      PENDING*|RUNNING*|COMPLETING*|CONFIGURING*|'') sleep 1 ;;
+      *) break ;;
+    esac
+  done
+  uv run rundr logs "$run_id" --data-dir "$temporary/records" --json \
+    >"$probe/logs.json" 2>"$probe/logs.stderr" || true
+  uv run rundr status "$run_id" --data-dir "$temporary/records" --json \
+    >"$probe/status.json"
+
+  python3 - "$probe" "$run_exit" "$state" "$expected_exit" "$expected_state" "$expected_native" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+directory, run_exit, slurm, expected_exit, expected_state, expected_native = sys.argv[1:]
+probe = Path(directory)
+run = json.loads((probe / "run.json").read_text(encoding="utf-8"))["run"]
+status = json.loads((probe / "status.json").read_text(encoding="utf-8"))["status"]
+task, = status["task_details"]
+observed = (run_exit, run["state"], task["state"], task["native_state"], slurm)
+expected = (expected_exit, expected_state, expected_state, expected_native, expected_native)
 print(
-    run["run_id"],
-    run["scheduler_job_ids"][0],
-    run["state"],
-    next(iter(task_codes.values()), "missing"),
+    f"{probe.name}: run={run['run_id']} job={run['scheduler_job_ids'][0]} "
+    f"cli_exit={run_exit} run_state={run['state']} task={task['state']} "
+    f"native={task['native_state']} slurm={slurm} task_exit={task['exit_code']}"
 )
+if observed != expected:
+    raise SystemExit(f"{probe.name}: expected {expected}, observed {observed}")
+if expected_native == "OUT_OF_MEMORY" and not run.get("task_exit_codes"):
+    raise SystemExit("Missing Rundra OOM task exit code")
 PY
-)
-if [[ $run_state != FAILED || $task_exit_code == missing ]]; then
-  printf 'Unexpected Rundra OOM Run record: run=%s state=%s task_exit=%s.\n' \
-    "$run_id" "$run_state" "$task_exit_code" >&2
-  exit 1
-fi
+}
 
-status_json="$temporary/status.json"
-uv run rundr status "$run_id" \
-  --data-dir "$temporary/records" --json >"$status_json"
-read -r task_state native_state persisted_exit < <(python3 - "$status_json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as source:
-    detail = json.load(source)["status"]["task_details"][0]
-print(detail["state"], detail["native_state"], detail["exit_code"])
-PY
-)
-if [[ $task_state != FAILED || $native_state != OUT_OF_MEMORY ]]; then
-  printf 'Unexpected Rundra OOM Task record: state=%s native_state=%s exit=%s.\n' \
-    "$task_state" "$native_state" "$persisted_exit" >&2
-  exit 1
-fi
-
-state=
-for _ in $(seq 1 90); do
-  observation=$("${compose[@]}" exec -T controller \
-    scontrol show job --oneliner "$job_id" 2>/dev/null) || true
-  state=$(printf '%s\n' "$observation" \
-    | sed -n 's/.*JobState=\([^ ]*\).*/\1/p')
-  case "$state" in
-    OUT_OF_MEMORY*|FAILED*|CANCELLED*|TIMEOUT*) break ;;
-  esac
-  sleep 1
-done
-
-if [[ $state != OUT_OF_MEMORY* ]]; then
-  printf 'Expected Slurm job %s to be OUT_OF_MEMORY, observed %s.\n' "$job_id" "${state:-UNKNOWN}" >&2
-  exit 1
-fi
-printf 'Docker Slurm cgroup test passed: control=SUCCEEDED run=%s task=%s native=%s task_exit=%s memory_job=%s state=%s\n' \
-  "$run_id" "$task_state" "$native_state" "$persisted_exit" "$job_id" "$state"
+run_probe control false 0 SUCCEEDED COMPLETED
+run_probe pressure true 2 FAILED OUT_OF_MEMORY
+printf 'Docker Slurm cgroup test passed.\n'

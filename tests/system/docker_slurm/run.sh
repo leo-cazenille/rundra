@@ -1,38 +1,42 @@
 #!/bin/sh
 set -eu
 
-run_memory_pressure() {
-    cgroup_path=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
-    events="/sys/fs/cgroup${cgroup_path}/memory.events"
-    test -r "$events"
-    oom_before=$(awk '$1 == "oom_kill" { print $2 }' "$events")
-
-    pids=
-    index=0
-    while [ "$index" -lt 96 ]; do
-        awk 'BEGIN { value = sprintf("%2097152s", "x"); system("sleep 10") }' &
-        pids="$pids $!"
-        index=$((index + 1))
+report_memory() {
+    printf 'cgroup probe: stage=%s path=%s\n' "$1" "$cgroup" >&2
+    for counter in memory.max memory.current memory.peak memory.events; do
+        if [ -r "$cgroup/$counter" ]; then
+            printf '%s: ' "$counter" >&2
+            cat "$cgroup/$counter" >&2
+        fi
     done
-    for pid in $pids; do
-        wait "$pid" || true
-    done
-
-    oom_after=$(awk '$1 == "oom_kill" { print $2 }' "$events")
-    if [ "$oom_after" -gt "$oom_before" ]; then
-        exit 97
-    fi
 }
 
-for argument in "$@"; do
-    if [ -f "$argument" ] \
-        && grep -q '^memory_pressure:[[:space:]]*true[[:space:]]*$' "$argument"; then
-        run_memory_pressure
-    fi
-done
+run_memory_probe() {
+    cgroup_path=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+    cgroup="/sys/fs/cgroup${cgroup_path%/}"
+    # Slurm can enforce the limit above the task's leaf cgroup.
+    while [ "$cgroup" != /sys/fs/cgroup ] && [ "$(cat "$cgroup/memory.max")" = max ]; do
+        cgroup=${cgroup%/*}
+    done
+    test -r "$cgroup/memory.events"
+    report_memory "$1"
+    [ "$1" = pressure ] || return 0
+
+    # One 256 MiB read faults in twice the allocation without a fork storm.
+    allocator_exit=0
+    dd if=/dev/zero of=/dev/null bs=268435456 count=1 || allocator_exit=$?
+    report_memory after-pressure
+    printf 'cgroup probe: allocator exit=%s\n' "$allocator_exit" >&2
+    # Only Slurm's OUT_OF_MEMORY state is evidence of enforcement.
+    exit 97
+}
 
 config=$2
 seed=$4
+case $(awk '$1 == "memory_pressure:" {print $2}' "$config") in
+    false) run_memory_probe control ;;
+    true) run_memory_probe pressure ;;
+esac
 failure_seed=$(awk '$1 == "failure_seed:" {print $2}' "$config")
 sleep_seconds=$(awk '$1 == "sleep_seconds:" {print $2}' "$config")
 test "$sleep_seconds" = 0 || sleep "$sleep_seconds"
