@@ -425,6 +425,35 @@ class SqliteTaskStore:
             for row in rows
         )
 
+    def finish_blocked_tasks(
+        self, run_id: RunId, state: ExecutionState, native_state: str
+    ) -> None:
+        """Close initialized Tasks blocked by a failed preparation dependency."""
+        if state not in {ExecutionState.FAILED, ExecutionState.CANCELLED}:
+            raise ValueError("Blocked Tasks require a failed or cancelled preparation")
+        expected = self.task_space(run_id).task_count
+        try:
+            with self._open_existing(run_id) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                count = connection.execute("SELECT COUNT(*) FROM task_state").fetchone()
+                if count is None or count[0] != expected:
+                    raise RunStoreError(f"Run {run_id} has incomplete Task state")
+                connection.execute(
+                    "UPDATE task_state SET execution_state = ?, native_state = ?, "
+                    "exit_code = NULL WHERE execution_state NOT IN (?, ?, ?)",
+                    (
+                        state.value,
+                        native_state,
+                        ExecutionState.SUCCEEDED.value,
+                        ExecutionState.FAILED.value,
+                        ExecutionState.CANCELLED.value,
+                    ),
+                )
+        except sqlite3.Error as error:
+            raise RunStoreError(
+                f"Could not close blocked Tasks for Run {run_id}"
+            ) from error
+
     def journal_cache(self, run_id: RunId) -> dict[str, bytes]:
         """Read optional, reconstructable transport state from the Task database."""
         try:

@@ -236,6 +236,8 @@ class SchedulerLifecycleService:
         """Query and durably apply every Task scheduler observation."""
         _require_record(record)
         current = self._refresh_preparation(record)
+        if current.run.state in _TERMINAL_STATES:
+            return current
         repaired = self._repair_aggregate_state(current)
         if repaired != current:
             self._store.update(repaired, expected=current)
@@ -288,6 +290,13 @@ class SchedulerLifecycleService:
         return updated
 
     def _repair_aggregate_state(self, record: RunRecord) -> RunRecord:
+        # A Task FINISH precedes publication of the lane's output shard.
+        # Without a durable worker result, even a complete set of Task facts
+        # must go through a fresh scheduler poll. This includes older records.
+        pool = record.is_compact or "bundle_status_root" in record.scheduler_metadata
+        workers = record.scheduler_metadata.get("bundle_worker_state")
+        if pool and workers != ExecutionState.SUCCEEDED.value:
+            return record
         if record.is_compact:
             if self._task_store is None:
                 return record
@@ -426,10 +435,30 @@ class SchedulerLifecycleService:
                 if observation.state is ExecutionState.CANCELLED
                 else ExecutionState.FAILED
             )
+            native = f"PREPARATION_{terminal_state.value}"
+            if record.is_compact and record.scheduler_job_ids:
+                if self._task_store is None:
+                    raise OrchestrationError(
+                        code="TASK_STATE_UNAVAILABLE",
+                        message=f"Run {record.run.id} requires its compact Task state",
+                        run_id=record.run.id,
+                    )
+                # The afterok dependency prevented any scientific command
+                # from starting. Commit the sidecar before closing the JSON
+                # record so an interrupted refresh can safely be repeated.
+                self._task_store.finish_blocked_tasks(
+                    record.run.id, terminal_state, native
+                )
             updated = replace(
                 _with_execution_state(updated, terminal_state),
                 completed_at=self._clock(),
-                native_state=f"PREPARATION_{terminal_state.value}",
+                native_state=native,
+                task_native_states={task.id: native for task in record.run.tasks},
+                scheduler_metadata={
+                    **record.scheduler_metadata,
+                    "active_workers": 0,
+                    "running_tasks": 0,
+                },
             )
         self._store.update(updated, expected=record)
         return updated
@@ -612,7 +641,11 @@ class SchedulerLifecycleService:
             and observation.metadata.get("cancellation_acknowledged") is True
             for observation in cancellation_observations
         )
-        if cancellation_acknowledged and record.run.tasks and not record.is_compact:
+        if (
+            cancellation_acknowledged
+            and record.run.tasks
+            and "bundle_status_root" not in record.scheduler_metadata
+        ):
             tasks = tuple(
                 task
                 if task.state in _TERMINAL_STATES
@@ -2232,6 +2265,49 @@ def _retrieval_destination(destination: PurePath) -> PurePath:
     return PurePath(Path(str(destination)).resolve())
 
 
+def _bundle_task_outcome(
+    current: ExecutionState,
+    worker: SchedulerObservation,
+    *,
+    started: bool,
+    code: int | None,
+    compact: bool,
+) -> tuple[ExecutionState, str, int | None]:
+    """Resolve an unfinished Task without treating a worker exit as a Task exit."""
+    if code is not None:
+        if code == 0:
+            return ExecutionState.SUCCEEDED, "BUNDLED_TASK_SUCCEEDED", code
+        if compact and code == 125:
+            return ExecutionState.FAILED, "BUNDLE_RETRY_EXHAUSTED", code
+        return ExecutionState.FAILED, "BUNDLED_TASK_FAILED", code
+    if worker.state is ExecutionState.CANCELLED:
+        return ExecutionState.CANCELLED, worker.native_state, None
+    if worker.state in _TERMINAL_STATES:
+        return ExecutionState.FAILED, "BUNDLE_JOURNAL_MISSING", 125
+    if worker.state is ExecutionState.UNKNOWN:
+        return ExecutionState.UNKNOWN, worker.native_state, None
+    if started or current is ExecutionState.RUNNING:
+        return ExecutionState.RUNNING, "BUNDLED_TASK_RUNNING", None
+    return ExecutionState.QUEUED, worker.native_state, None
+
+
+def _bundle_run_state(
+    previous: ExecutionState,
+    tasks: tuple[ExecutionState, ...],
+    workers: tuple[ExecutionState, ...],
+    metadata: dict[str, NativeValue],
+) -> ExecutionState:
+    """FINISH closes a Task, but only worker exit closes its publication."""
+    task_state = aggregate_execution_state(tasks)
+    worker_state = aggregate_execution_state(workers)
+    metadata["bundle_worker_state"] = worker_state.value
+    if worker_state in _TERMINAL_STATES:
+        return aggregate_execution_state((task_state, worker_state))
+    if task_state in _TERMINAL_STATES:
+        return ExecutionState.RUNNING
+    return _monotonic_observed_state(previous, task_state)
+
+
 def _compact_observed_record(
     record: RunRecord,
     scheduler: Scheduler,
@@ -2270,83 +2346,38 @@ def _compact_observed_record(
         assert state.scheduler_id is not None
         observation = by_native[state.scheduler_id]
         task_id = state.coordinate.task_id
-        if task_id in finished:
-            attempt, code, _, _ = finished[task_id]
-            execution = ExecutionState.SUCCEEDED if code == 0 else ExecutionState.FAILED
-            native_state = (
-                "BUNDLED_TASK_SUCCEEDED"
-                if code == 0
-                else (
-                    "BUNDLE_RETRY_EXHAUSTED" if code == 125 else "BUNDLED_TASK_FAILED"
-                )
+        finish = finished.get(task_id)
+        start = started.get(task_id)
+        attempt = state.attempt
+        if finish is not None:
+            attempt = finish[0]
+        elif start is not None:
+            attempt = start[0]
+        execution, native_state, code = _bundle_task_outcome(
+            state.execution_state,
+            observation,
+            started=start is not None,
+            code=finish[1] if finish is not None else None,
+            compact=True,
+        )
+        updated_states.append(
+            replace(
+                state,
+                execution_state=execution,
+                native_state=native_state,
+                exit_code=code,
+                attempt=attempt,
             )
-            updated_states.append(
-                replace(
-                    state,
-                    execution_state=execution,
-                    native_state=native_state,
-                    exit_code=code,
-                    attempt=attempt,
-                )
-            )
-        elif task_id in started:
-            attempt, _, _ = started[task_id]
-            updated_states.append(
-                replace(
-                    state,
-                    execution_state=ExecutionState.RUNNING,
-                    native_state="BUNDLED_TASK_RUNNING",
-                    attempt=attempt,
-                )
-            )
-        elif observation.state in {
-            ExecutionState.SUBMITTED,
-            ExecutionState.QUEUED,
-            ExecutionState.RUNNING,
-        }:
-            updated_states.append(
-                replace(
-                    state,
-                    execution_state=ExecutionState.QUEUED,
-                    native_state=observation.native_state,
-                )
-            )
-        elif observation.state is ExecutionState.CANCELLED:
-            updated_states.append(
-                replace(
-                    state,
-                    execution_state=ExecutionState.CANCELLED,
-                    native_state=observation.native_state,
-                )
-            )
-        else:
-            updated_states.append(
-                replace(
-                    state,
-                    execution_state=ExecutionState.FAILED,
-                    native_state="BUNDLE_JOURNAL_MISSING",
-                    exit_code=125,
-                )
-            )
+        )
     task_store.update_batch(record.run.id, tuple(updated_states))
-    execution_state = aggregate_execution_state(
-        tuple(state.execution_state for state in updated_states)
-    )
     worker_states = tuple(observation.state for observation in scheduler_observations)
-    workers_terminal = all(state in _TERMINAL_STATES for state in worker_states)
-    if not workers_terminal and execution_state in _TERMINAL_STATES:
-        # FINISH is emitted before the worker seals and publishes its result
-        # shard. Keep the Run active until the scheduler confirms that every
-        # worker has crossed that publication barrier.
-        execution_state = ExecutionState.RUNNING
-    elif ExecutionState.FAILED in worker_states:
-        execution_state = ExecutionState.FAILED
-    elif (
-        ExecutionState.CANCELLED in worker_states
-        and execution_state is ExecutionState.SUCCEEDED
-    ):
-        execution_state = ExecutionState.CANCELLED
     scheduler_metadata = dict(record.scheduler_metadata)
+    execution_state = _bundle_run_state(
+        record.run.state,
+        tuple(state.execution_state for state in updated_states),
+        worker_states,
+        scheduler_metadata,
+    )
     scheduler_metadata["running_tasks"] = sum(
         state.execution_state is ExecutionState.RUNNING for state in updated_states
     )
@@ -2387,7 +2418,7 @@ def _compact_observed_record(
             for value in {item.native_state for item in updated_states}
         }
     )
-    if any(
+    if execution_state not in _TERMINAL_STATES or any(
         state in {ExecutionState.FAILED, ExecutionState.CANCELLED}
         for state in worker_states
     ):
@@ -2673,24 +2704,37 @@ def _observed_records(
     if not observations or not set(observations).issubset(expected_task_ids):
         raise ValueError("Scheduler observations contain no known Run Tasks")
     record = _stamp_scheduler_observation(record, observed_at)
+    bundled = "bundle_status_root" in record.scheduler_metadata
     tasks = tuple(
         replace(
             task,
             state=_monotonic_observed_state(task.state, observations[task.id].state),
         )
-        if task.id in observations
+        if not bundled and task.id in observations
         else task
         for task in record.run.tasks
     )
-    state = aggregate_execution_state(tuple(task.state for task in tasks))
+    # For bundled Tasks the scheduler describes the worker, not the
+    # command. Keep previously persisted Task facts for journal reconciliation.
+    state = (
+        record.run.state
+        if bundled
+        else aggregate_execution_state(tuple(task.state for task in tasks))
+    )
     updated = replace(record, run=replace(record.run, tasks=tasks, state=state))
     exit_codes = dict(record.task_exit_codes)
     native_states = dict(record.task_native_states)
     for task_id, observation in task_observations:
+        if bundled:
+            continue
         if observation.exit_code is not None:
             exit_codes[task_id] = observation.exit_code
         native_states[task_id] = observation.native_state
-    terminal = state in _TERMINAL_STATES
+    terminal = (
+        all(item.state in _TERMINAL_STATES for _, item in task_observations)
+        if bundled
+        else state in _TERMINAL_STATES
+    )
     nodes = tuple(
         str(node)
         for _, observation in task_observations
@@ -2745,7 +2789,7 @@ def _observed_records(
             or (max(finished_values) if finished_values else None)
             or observed_at
             if terminal
-            else record.completed_at
+            else None
         ),
         native_state=(
             distinct_native_states[0] if len(distinct_native_states) == 1 else "MIXED"
@@ -2784,25 +2828,14 @@ def _apply_bundle_journals(
     if transport is None:
         raise ValueError("Bundled Run reconciliation requires its transport")
     observations = dict(task_observations)
-    terminal_references = tuple(
-        dict.fromkeys(
-            record.task_scheduler_ids[task_id]
-            for task_id, observation in task_observations
-            if observation.state
-            in {
-                ExecutionState.SUBMITTED,
-                ExecutionState.QUEUED,
-                ExecutionState.RUNNING,
-                ExecutionState.SUCCEEDED,
-                ExecutionState.FAILED,
-                ExecutionState.CANCELLED,
-            }
-        )
-    )
+    workers = {
+        observation.reference: observation for _, observation in task_observations
+    }
+    references = tuple(reference.native_id for reference in workers)
     journal_codes: dict[TaskId, int] = {}
     journal_started: dict[TaskId, tuple[int, str]] = {}
     journal_finished: dict[TaskId, tuple[int, int, str]] = {}
-    if terminal_references:
+    if references:
         try:
             result = transport.run(
                 Command(
@@ -2812,15 +2845,16 @@ def _apply_bundle_journals(
                         (
                             "status=$1; shift; for native do "
                             'aggregate="$status/$native.tsv"; '
-                            'if [ -f "$aggregate" ]; then cat -- "$aggregate"; '
+                            'if [ -f "$aggregate" ]; then cat -- "$aggregate" || exit 74; '
                             "continue; fi; "
                             'for path in "$status/$native".lane-*.tsv '
                             '"$status/$native".lane-*.tsv.*; do '
-                            '[ -f "$path" ] && cat -- "$path"; done; done; :'
+                            '[ -f "$path" ] || continue; '
+                            'cat -- "$path" || [ ! -e "$path" ] || exit 74; done; done; :'
                         ),
                         "rundra-bundle-status",
                         status_value,
-                        *terminal_references,
+                        *references,
                     )
                 )
             )
@@ -2864,6 +2898,8 @@ def _apply_bundle_journals(
                 if task_id not in known:
                     raise ValueError("Bundled Task FINISH event is invalid")
                 code = int(fields[2])
+                if not 0 <= code <= 255:
+                    raise ValueError("Bundled Task exit code is outside shell range")
                 finish_event = (code, int(fields[3]), fields[4])
                 previous_finish = journal_finished.get(task_id)
                 if previous_finish is not None and previous_finish != finish_event:
@@ -2893,48 +2929,35 @@ def _apply_bundle_journals(
     exit_codes = dict(record.task_exit_codes)
     native_states = dict(record.task_native_states)
     for task in record.run.tasks:
-        observation = observations[task.id]
-        if task.id in journal_codes:
-            code = journal_codes[task.id]
-            state = ExecutionState.SUCCEEDED if code == 0 else ExecutionState.FAILED
-            tasks.append(replace(task, state=state))
-            exit_codes[task.id] = code
-            native_states[task.id] = (
-                "BUNDLED_TASK_SUCCEEDED" if code == 0 else "BUNDLED_TASK_FAILED"
-            )
+        if task.state in _TERMINAL_STATES:
+            tasks.append(task)
             continue
-        # A START does not prove a Task is still alive after its worker exits.
-        if task.id in journal_started and observation.state not in _TERMINAL_STATES:
-            tasks.append(replace(task, state=ExecutionState.RUNNING))
-            native_states[task.id] = "BUNDLED_TASK_RUNNING"
-            continue
-        if observation.state in {
-            ExecutionState.SUBMITTED,
-            ExecutionState.QUEUED,
-            ExecutionState.RUNNING,
-        }:
-            tasks.append(replace(task, state=ExecutionState.QUEUED))
-            continue
-        if observation.state is ExecutionState.CANCELLED:
-            tasks.append(replace(task, state=ExecutionState.CANCELLED))
-            # The worker's exit code is not an exit code for an unfinished Task.
+        state, native, outcome = _bundle_task_outcome(
+            task.state,
+            observations[task.id],
+            started=task.id in journal_started,
+            code=journal_codes.get(task.id),
+            compact=False,
+        )
+        tasks.append(replace(task, state=state))
+        native_states[task.id] = native
+        if outcome is None:
             exit_codes.pop(task.id, None)
-            continue
-        tasks.append(replace(task, state=ExecutionState.FAILED))
-        exit_codes[task.id] = 125
-        native_states[task.id] = "BUNDLE_JOURNAL_MISSING"
+        else:
+            exit_codes[task.id] = outcome
     task_tuple = tuple(tasks)
     scheduler_metadata = dict(record.scheduler_metadata)
+    worker_states = tuple(worker.state for worker in workers.values())
+    run_state = _bundle_run_state(
+        record.run.state,
+        tuple(task.state for task in task_tuple),
+        worker_states,
+        scheduler_metadata,
+    )
     scheduler_metadata["running_tasks"] = sum(
         task.state is ExecutionState.RUNNING for task in task_tuple
     )
-    scheduler_metadata["active_workers"] = len(
-        {
-            observation.reference.native_id
-            for _, observation in task_observations
-            if observation.state is ExecutionState.RUNNING
-        }
-    )
+    scheduler_metadata["active_workers"] = worker_states.count(ExecutionState.RUNNING)
     scheduler_metadata.pop("throughput_tasks_per_second", None)
     scheduler_metadata.pop("eta_seconds", None)
     estimate = _progress_estimate(
@@ -2953,13 +2976,16 @@ def _apply_bundle_journals(
             for value in set(native_states.values())
         }
     )
+    if run_state not in _TERMINAL_STATES or any(
+        item in {ExecutionState.FAILED, ExecutionState.CANCELLED}
+        for item in worker_states
+    ):
+        native_state = _aggregate_native_counts(
+            {worker.native_state: 1 for worker in workers.values()}
+        )
     return replace(
         record,
-        run=replace(
-            record.run,
-            tasks=task_tuple,
-            state=aggregate_execution_state(tuple(task.state for task in task_tuple)),
-        ),
+        run=replace(record.run, tasks=task_tuple, state=run_state),
         task_exit_codes=exit_codes,
         task_native_states=native_states,
         native_state=native_state or record.native_state,
