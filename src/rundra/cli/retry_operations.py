@@ -20,7 +20,7 @@ from rundra.cli.operations import (
 from rundra.cli.retained_inputs import RetainedInputError, RetainedInputs
 from rundra.config.errors import ConfigError
 from rundra.config.targets import load_targets_config
-from rundra.domain.campaigns import CampaignId
+from rundra.domain.campaigns import CampaignId, CampaignSubmissionState
 from rundra.domain.models import Command, ConfigSnapshot, RunId, TaskId
 from rundra.domain.parameters import ParameterSet
 from rundra.domain.records import RunRecord
@@ -97,6 +97,15 @@ def retry_operation(
                     "RETRY_LAUNCH_REQUIRED",
                     "Select a campaign child with --launch",
                     {"launches": tuple(item.name for item in campaign.launches)},
+                )
+            if child.submission_state not in {
+                CampaignSubmissionState.SUBMITTED,
+                CampaignSubmissionState.CANCELLED,
+            }:
+                return _failure(
+                    "RETRY_LAUNCH_UNAVAILABLE",
+                    "Retry requires a submitted campaign child; resolve incomplete submissions first",
+                    {"launch": child.name, "run_id": str(child.run_id)},
                 )
             selector = str(child.run_id)
         elif launch is not None:
@@ -175,14 +184,24 @@ def retry_operation(
                 raise RetainedInputError(
                     "The retained container image is unavailable on the retry target"
                 )
-            if parent.container_digest is not None and confirm_tasks is not None:
+            if parent.container_digest is not None:
+                expected_digest = parent.container_digest.removeprefix(
+                    "sha256:"
+                ).lower()
                 checksum = transport.run(Command(("sha256sum", "--", image_path)))
-                if checksum.exit_code != 0 or checksum.stdout.split()[:1] != [
-                    parent.container_digest
-                ]:
+                words = checksum.stdout.split()
+                if checksum.exit_code != 0 or not words:
+                    raise RetainedInputError(
+                        "Cannot verify the retained container image"
+                    )
+                if words[0].lower() != expected_digest:
                     return _failure(
                         "RETRY_IMAGE_MISMATCH",
                         "The target image differs from the recorded image digest",
+                        {
+                            "expected_sha256": expected_digest,
+                            "observed_sha256": words[0],
+                        },
                     )
         source = inputs.require_source()
         if parent.preparation is not None and parent.preparation.builder_status not in {
@@ -310,7 +329,11 @@ def retry_operation(
                 ),
                 worker_resources=None if sizing is None else sizing.worker_resources,
                 retry_parent=parent.run.id,
-                retry_image_digest=parent.container_digest,
+                retry_image_digest=(
+                    parent.container_digest.removeprefix("sha256:").lower()
+                    if parent.container_digest is not None
+                    else None
+                ),
             )
             result = (
                 service.submit_one(request)
@@ -351,11 +374,9 @@ def _failed_tasks(
             for task in record.run.tasks
             if task.state is ExecutionState.FAILED
         )
+    assert record.task_space is not None
     tasks = []
-    for state in task_store.all_states(record.run.id):
-        if state.execution_state is not ExecutionState.FAILED:
-            continue
-        coordinate = state.coordinate
+    for coordinate in task_store.failed_coordinates(record.run.id, record.task_space):
         config = inputs.compact_config(coordinate.parameter_set_ordinal)
         tasks.append(
             RetryTask(

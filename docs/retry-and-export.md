@@ -25,10 +25,14 @@ host. Use `--image /target/path/image.sif` to select a verified copy at a new
 location. With an unpinned absolute image on the original host the retry reuses
 the saved image path. The target's current resource policy still applies.
 
-A compact Run needs its SQLite Task state and the staged parameter manifest.
-Rundra checks each referenced config against the manifest SHA-256. A missing
-or changed retained input stops retry before submission. Keep the Run
-workspace until you have finished retrying its Tasks.
+A compact Run needs a complete, terminal SQLite Task store matching the
+recorded TaskSpace and the staged parameter manifest. Rundra selects failed
+coordinates in ordinal order without loading successful Task records. It
+checks each referenced config against the manifest SHA-256. For an absolute
+image with a recorded digest, preview and execution both verify the image on
+the selected target. A missing or changed retained input stops retry before
+submission. Keep the Run workspace until you have finished retrying its Tasks.
+See also [campaign recovery and placement](campaign-recovery.md).
 
 To retry one launch from a campaign, select it explicitly:
 

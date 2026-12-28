@@ -405,6 +405,45 @@ class SqliteTaskStore:
                 f"Could not initialize compact submission for Run {run_id}: {error}"
             ) from error
 
+    def failed_coordinates(
+        self, run_id: RunId, expected: TaskSpace
+    ) -> tuple[TaskCoordinate, ...]:
+        """Read only failed coordinates, from one complete terminal snapshot."""
+        try:
+            if self.task_space(run_id) != expected:
+                raise RunStoreError(f"TaskSpace mismatch for Run {run_id}")
+            with self._open_existing(run_id) as connection:
+                connection.execute("BEGIN")
+                count, first, last, unfinished = connection.execute(
+                    "SELECT COUNT(*), MIN(ordinal), MAX(ordinal), "
+                    "SUM(execution_state NOT IN (?, ?, ?)) FROM task_state",
+                    (
+                        ExecutionState.SUCCEEDED.value,
+                        ExecutionState.FAILED.value,
+                        ExecutionState.CANCELLED.value,
+                    ),
+                ).fetchone()
+                if (count, first, last, unfinished) != (
+                    expected.task_count,
+                    0,
+                    expected.task_count - 1,
+                    0,
+                ):
+                    raise RunStoreError(
+                        f"Run {run_id} has incomplete or nonterminal compact Task state"
+                    )
+                return tuple(
+                    expected.coordinate(ordinal)
+                    for (ordinal,) in connection.execute(
+                        "SELECT ordinal FROM task_state WHERE execution_state = ? ORDER BY ordinal",
+                        (ExecutionState.FAILED.value,),
+                    )
+                )
+        except sqlite3.Error as error:
+            raise RunStoreError(
+                f"Could not read failed Tasks for Run {run_id}: {error}"
+            ) from error
+
     def all_states(self, run_id: RunId) -> tuple[TaskState, ...]:
         """Return every explicitly initialized compact Task state."""
 

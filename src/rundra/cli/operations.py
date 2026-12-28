@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import secrets
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -2759,12 +2760,18 @@ def wait_operation(
     monotonic_clock: Callable[[], float] = monotonic,
     query_failure_limit: int = _DEFAULT_QUERY_FAILURE_LIMIT,
 ) -> OperationResult[WaitValue]:
-    if timeout is not None and (type(timeout) not in (int, float) or timeout < 0):
+    if timeout is not None and (
+        type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0
+    ):
         return OperationResult.failure(
             "wait",
             OperationError("INVALID_TIMEOUT", "Wait timeout must be non-negative"),
         )
-    if type(poll_interval) not in (int, float) or poll_interval <= 0:
+    if (
+        type(poll_interval) not in (int, float)
+        or not math.isfinite(poll_interval)
+        or poll_interval <= 0
+    ):
         return OperationResult.failure(
             "wait",
             OperationError(
@@ -2803,9 +2810,10 @@ def wait_operation(
         )
         if not status.ok:
             assert status.error is not None
-            if status.error.code == "RUN_STORE_CONFLICT":
-                continue
-            if status.error.details.get("retryable") is True:
+            if (
+                status.error.code == "RUN_STORE_CONFLICT"
+                or status.error.details.get("retryable") is True
+            ):
                 consecutive_query_failures += 1
                 elapsed = max(0.0, monotonic_clock() - started)
                 if timeout is not None and elapsed >= float(timeout):
@@ -2936,12 +2944,18 @@ def await_runs_operation(
             "await",
             OperationError("INVALID_AWAIT_CONDITION", "--until must be 'all' or 'any'"),
         )
-    if timeout is not None and (type(timeout) not in (int, float) or timeout < 0):
+    if timeout is not None and (
+        type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0
+    ):
         return OperationResult.failure(
             "await",
             OperationError("INVALID_TIMEOUT", "Await timeout must be non-negative"),
         )
-    if type(poll_interval) not in (int, float) or poll_interval <= 0:
+    if (
+        type(poll_interval) not in (int, float)
+        or not math.isfinite(poll_interval)
+        or poll_interval <= 0
+    ):
         return OperationResult.failure(
             "await",
             OperationError(
@@ -3003,12 +3017,18 @@ def await_runs_operation(
             )
             if not status.ok:
                 assert status.error is not None
-                if status.error.code == "RUN_STORE_CONFLICT":
-                    retry_snapshot = True
-                    break
-                if status.error.details.get("retryable") is True:
+                if (
+                    status.error.code == "RUN_STORE_CONFLICT"
+                    or status.error.details.get("retryable") is True
+                ):
                     consecutive_query_failures += 1
                     elapsed = max(0.0, monotonic_clock() - started)
+                    if (
+                        timeout is not None
+                        and elapsed >= timeout
+                        and last_statuses is None
+                    ):
+                        return OperationResult.failure("await", status.error)
                     if (
                         timeout is not None
                         and elapsed >= float(timeout)
