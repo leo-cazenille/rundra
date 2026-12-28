@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rundra.adapters.placement_capacity import slurm_placement_inventory
 from rundra.cli.campaign_operations import (
     CampaignDoctorValue,
     CampaignLaunchDoctorValue,
@@ -50,6 +51,7 @@ from rundra.domain.campaigns import CampaignFailurePolicy, valid_campaign_launch
 from rundra.domain.models import ResourceRequest
 from rundra.domain.placement import PlacementDecision, PlacementTargetDecision
 from rundra.domain.scaling import SeedRange
+from rundra.orchestration.models import ExecutionPlan
 from rundra.ports import (
     NodeInventoryQueryError,
     NodeInventoryUnavailable,
@@ -272,32 +274,47 @@ def placement_plan_operation(
             ),
         )
 
-    first = resolve_run_inputs_operation(
-        experiment_source,
-        config=config,
-        seed=seed,
-        seeds=seeds,
-        target=candidate_names[0],
-        targets_file=resolved_targets_file,
-        source_root=source_root,
-        destination=destination,
-        data_dir=data_dir,
-        project_file=project_file,
-        profile=profile,
-        user_config_source=user_config_source,
-        random_seed=random_seed,
-        operation="plan",
-        prepare_location=prepare_location,
-        rebuild=rebuild,
-        rebuild_image=rebuild_image,
-        offline=offline,
-        workers=workers,
-        task_slots_per_worker=task_slots_per_worker,
-        fetch_mode=fetch_mode,
-    )
-    if not first.ok:
-        assert first.error is not None
-        return OperationResult.failure("plan", first.error)
+    # Resolve a generated seed only once. A candidate-specific failure must
+    # not prevent a later, healthy candidate from establishing the Task space.
+    first_error = None
+    for initial in candidate_names:
+        if target_config.targets[
+            initial
+        ].transport.kind == "local" or not valid_campaign_launch_name(initial):
+            continue
+        first = resolve_run_inputs_operation(
+            experiment_source,
+            config=config,
+            seed=seed,
+            seeds=seeds,
+            target=initial,
+            targets_file=resolved_targets_file,
+            source_root=source_root,
+            destination=destination,
+            data_dir=data_dir,
+            project_file=project_file,
+            profile=profile,
+            user_config_source=user_config_source,
+            random_seed=random_seed,
+            operation="plan",
+            prepare_location=prepare_location,
+            rebuild=rebuild,
+            rebuild_image=rebuild_image,
+            offline=offline,
+            workers=workers,
+            task_slots_per_worker=task_slots_per_worker,
+            fetch_mode=fetch_mode,
+        )
+        if first.ok:
+            break
+        if first_error is None:
+            first_error = first.error
+    else:
+        if first_error is not None:
+            return OperationResult.failure("plan", first_error)
+        return _failure(
+            "PLACEMENT_NO_ELIGIBLE_TARGETS", "No usable remote candidate names"
+        )
     assert first.value is not None
     bounds = _contiguous_seed_bounds(first.value)
     if bounds is None:
@@ -315,8 +332,16 @@ def placement_plan_operation(
     accepted: list[tuple[str, int, ResolvedRunInputs]] = []
     decisions: list[PlacementTargetDecision] = []
     task_multiplier: int | None = None
+    evidence: dict[str, tuple[ResourceRequest, tuple[SchedulerPartition, ...]]] = {}
     for candidate in candidate_names:
         configured = target_config.targets[candidate]
+        if not valid_campaign_launch_name(candidate):
+            decisions.append(
+                PlacementTargetDecision(
+                    candidate, False, "target name is not a valid campaign launch name"
+                )
+            )
+            continue
         if configured.transport.kind == "local":
             decisions.append(
                 PlacementTargetDecision(candidate, False, "local target is not remote")
@@ -370,15 +395,18 @@ def placement_plan_operation(
                 PlacementTargetDecision(candidate, False, "scheduler is synchronous")
             )
             continue
-        observation = (
-            observer(resolved_targets_file, candidate)
-            if observer is not None
-            else _observe_target(
-                resolved_targets_file,
-                candidate,
-                execution_plan.worker_resources or execution_plan.units[0].resources,
-            )
+        allocation = (
+            execution_plan.worker_resources or execution_plan.units[0].resources
         )
+        try:
+            observation = (
+                observer(resolved_targets_file, candidate)
+                if observer is not None
+                else _observe_target(resolved_targets_file, candidate, allocation)
+            )
+        except (OSError, RuntimeError, ValueError):
+            decisions.append(PlacementTargetDecision(candidate, False, "unreachable"))
+            continue
         if not observation.ok:
             reason = (
                 observation.error.message
@@ -412,6 +440,16 @@ def placement_plan_operation(
                     partition=inventory_item.name,
                     utilization_percent=inventory_item.utilization_percent,
                     idle_cpus=inventory_item.cpu_idle,
+                )
+            )
+            continue
+        if not _walltime_fits(allocation, inventory_item):
+            decisions.append(
+                PlacementTargetDecision(
+                    candidate,
+                    False,
+                    "requested walltime exceeds partition limit",
+                    partition=inventory_item.name,
                 )
             )
             continue
@@ -456,19 +494,16 @@ def placement_plan_operation(
             if execution_plan.task_space is None
             else execution_plan.task_space.task_count
         )
-        planned_capacity = execution_plan.concurrent_task_capacity or task_count
-        logical_cpus = max(
-            1,
-            execution_plan.units[0].resources.tasks
-            * execution_plan.units[0].resources.cpus_per_task,
-        )
-        usable_capacity = min(planned_capacity, idle_cpus // logical_cpus)
+        planned_capacity = _planned_capacity(execution_plan, task_count)
+        width = allocation.tasks * allocation.cpus_per_task
+        slots = execution_plan.task_slots_per_worker or 1
+        usable_capacity = min(planned_capacity, idle_cpus // width * slots)
         if usable_capacity < 1:
             decisions.append(
                 PlacementTargetDecision(
                     candidate,
                     False,
-                    "insufficient idle CPUs for one Task",
+                    "insufficient idle CPUs for one whole allocation",
                     partition=inventory_item.name,
                     utilization_percent=utilization,
                     idle_cpus=idle_cpus,
@@ -484,6 +519,7 @@ def placement_plan_operation(
                 "PLACEMENT_TASK_SPACE_MISMATCH",
                 "Candidate targets resolved different logical Task spaces",
             )
+        evidence[candidate] = allocation, observation.value
         accepted.append((candidate, usable_capacity, resolved.value))
         decisions.append(
             PlacementTargetDecision(
@@ -574,6 +610,50 @@ def placement_plan_operation(
             assert child_plan.error is not None
             return OperationResult.failure("plan", child_plan.error)
         assert child_plan.value is not None
+        final_plan = child_plan.value.plan
+        final_count = (
+            final_plan.task_space.task_count
+            if final_plan.task_space is not None
+            else len(final_plan.units)
+        )
+        if final_count != count * task_multiplier:
+            return _failure(
+                "PLACEMENT_TASK_SPACE_MISMATCH",
+                f"Task count changed while splitting target '{candidate}'",
+            )
+        measured, inventory = evidence[candidate]
+        final_request = final_plan.worker_resources or final_plan.units[0].resources
+        final_partition = _inventory_partition(
+            inventory, _selected_partition(final_plan)
+        )
+        if (
+            final_partition is None
+            or final_partition.availability.lower() not in {"up", "yes"}
+            or final_partition.utilization_percent is None
+            or final_partition.utilization_percent >= policy.max_utilization_percent
+            or (final_partition.cpu_idle or 0)
+            < max(
+                policy.minimum_idle_cpus,
+                final_request.tasks * final_request.cpus_per_task,
+            )
+            or not _walltime_fits(final_request, final_partition)
+            or not _covered_by_observation(final_request, measured)
+        ):
+            return _failure(
+                "PLACEMENT_ALLOCATION_CHANGED",
+                f"Final allocation for '{candidate}' is not covered by the observed capacity",
+            )
+        decisions = [
+            replace(
+                item,
+                partition=final_partition.name,
+                idle_cpus=final_partition.cpu_idle,
+                utilization_percent=final_partition.utilization_percent,
+            )
+            if item.target == candidate
+            else item
+            for item in decisions
+        ]
         explicit_launches.append(
             CampaignLaunchConfig(
                 name=candidate,
@@ -638,6 +718,41 @@ def _policy(name: str, project: ProjectLaunchConfig | None) -> PlacementPolicy:
     return project.placements[name]
 
 
+def _planned_capacity(plan: ExecutionPlan, task_count: int) -> int:
+    if plan.worker_count is not None:
+        return min(task_count, plan.worker_count * (plan.task_slots_per_worker or 1))
+    policy = plan.execution_policy
+    if policy is not None:
+        return min(task_count, policy.max_active_tasks, policy.max_concurrent_jobs)
+    return task_count
+
+
+def _walltime_fits(request: ResourceRequest, partition: SchedulerPartition) -> bool:
+    return (
+        request.walltime is None
+        or partition.max_walltime_seconds is None
+        or request.walltime.total_seconds() <= partition.max_walltime_seconds
+    )
+
+
+def _covered_by_observation(
+    request: ResourceRequest, measured: ResourceRequest
+) -> bool:
+    return (
+        request.nodes == measured.nodes
+        and request.tasks * request.cpus_per_task
+        <= measured.tasks * measured.cpus_per_task
+        and request.tasks * request.gpus_per_task
+        <= measured.tasks * measured.gpus_per_task
+        and (request.memory_bytes or 0) <= (measured.memory_bytes or 0)
+        and (
+            request.walltime is None
+            or measured.walltime is None
+            or request.walltime <= measured.walltime
+        )
+    )
+
+
 def _observe_target(
     targets_file: Path, target_name: str, request: ResourceRequest
 ) -> OperationResult[tuple[SchedulerPartition, ...]]:
@@ -673,7 +788,15 @@ def _observe_target(
         return _failure(
             "PLACEMENT_INVENTORY_FAILED", "Scheduler inventory query failed"
         )
-    return OperationResult.success("plan", inventory)
+    try:
+        fitted = slurm_placement_inventory(_transport(target), request, inventory)
+    except PlacementCapacityUnknown as error:
+        return _failure("PLACEMENT_CAPACITY_UNKNOWN", str(error))
+    except (NodeInventoryQueryError, NodeInventoryUnavailable, OSError, ValueError):
+        return _failure(
+            "PLACEMENT_CAPACITY_UNKNOWN", "Slurm per-node capacity is unavailable"
+        )
+    return OperationResult.success("plan", fitted)
 
 
 def _plan_child(
@@ -738,16 +861,25 @@ def _inventory_partition(
 def _allocate_seeds(seed_count: int, capacities: tuple[int, ...]) -> tuple[int, ...]:
     if not capacities or len(capacities) > seed_count:
         raise ValueError("Seed allocation inputs are invalid")
-    assignments = [1] * len(capacities)
-    remaining = seed_count - len(capacities)
+    if any(capacity < 1 for capacity in capacities):
+        raise ValueError("Placement capacities must be positive")
     total = sum(capacities)
-    remainders: list[tuple[int, int]] = []
-    for index, capacity in enumerate(capacities):
-        numerator = remaining * capacity
-        assignments[index] += numerator // total
-        remainders.append((numerator % total, index))
-    missing = seed_count - sum(assignments)
-    for _, index in sorted(remainders, key=lambda item: (-item[0], item[1]))[:missing]:
+    shares = [divmod(seed_count * capacity, total) for capacity in capacities]
+    assignments = [max(1, count) for count, _ in shares]
+    # Honouring the one-seed floor can consume more than the rounding budget.
+    # Take the excess from the most overrepresented eligible assignment.
+    while sum(assignments) > seed_count:
+        index = max(
+            (i for i, count in enumerate(assignments) if count > 1),
+            key=lambda i: (assignments[i] * total - seed_count * capacities[i], i),
+        )
+        assignments[index] -= 1
+    shortfall = seed_count - sum(assignments)
+    ranked = sorted(
+        range(len(shares)),
+        key=lambda i: (assignments[i] * total - seed_count * capacities[i], i),
+    )
+    for index in ranked[:shortfall]:
         assignments[index] += 1
     return tuple(assignments)
 

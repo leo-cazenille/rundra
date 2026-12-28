@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
-from rundra.adapters.node_inventory import _decode, _read
+from rundra.adapters.node_inventory import _decode, _read, slurm_partition_nodes
 from rundra.domain.models import ResourceRequest
 from rundra.ports import PlacementCapacityUnknown, SchedulerPartition, Transport
 
@@ -70,6 +71,61 @@ def _object(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise _unknown("scheduler returned incomplete capacity evidence")
     return value
+
+
+def slurm_placement_inventory(
+    transport: Transport,
+    request: ResourceRequest,
+    inventory: tuple[SchedulerPartition, ...],
+    *,
+    scontrol: str = "scontrol",
+) -> tuple[SchedulerPartition, ...]:
+    """Cap partition idle CPUs at whole allocations co-located on usable nodes."""
+    if request.nodes != 1:
+        raise _unknown("multi-node Slurm requests require explicit targeting")
+    options = request.native.get("slurm", {})
+    if options.get("constraint") or options.get("gres") or options.get("reservation"):
+        raise _unknown("Slurm resource constraints require explicit targeting")
+    nodes = slurm_partition_nodes(transport, scontrol)
+    width = request.tasks * request.cpus_per_task
+    needed_gpus = request.tasks * request.gpus_per_task
+    needed_memory = ((request.memory_bytes or 0) + 2**20 - 1) // 2**20 * 2**20
+    capacity: dict[str, int] = {}
+    seen: set[str] = set()
+    for node, partitions in nodes:
+        if node.name in seen:
+            raise _unknown("Slurm node inventory contains duplicate nodes")
+        seen.add(node.name)
+        if node.availability != "available" or node.cpu_idle is None:
+            continue
+        if options.get("exclusive") and node.cpu_allocated != 0:
+            continue
+        fits = node.cpu_idle // width
+        if needed_memory:
+            if node.memory_total_bytes is None or node.memory_allocated_bytes is None:
+                continue
+            available = max(0, node.memory_total_bytes - node.memory_allocated_bytes)
+            fits = min(fits, available // needed_memory)
+        if needed_gpus:
+            if node.gpus is None or node.gpus.allocated is None:
+                continue
+            fits = min(fits, (node.gpus.total - node.gpus.allocated) // needed_gpus)
+        if options.get("exclusive"):
+            fits = min(1, fits)
+        for partition in partitions:
+            capacity[partition] = capacity.get(partition, 0) + fits * width
+    result = []
+    for item in inventory:
+        if item.cpu_idle is None or item.cpu_other is None:
+            result.append(item)
+            continue
+        usable = min(item.cpu_idle // width * width, capacity.get(item.name, 0))
+        result.append(
+            replace(
+                item, cpu_idle=usable, cpu_other=item.cpu_other + item.cpu_idle - usable
+            )
+        )
+    return tuple(result)
 
 
 def _pbs_enabled(value: object) -> bool:
@@ -222,6 +278,12 @@ def condor_placement_inventory(
         machines.setdefault(machine, []).append(ad)
     total = allocated = idle = known = 0
     for slots in machines.values():
+        if not all(
+            isinstance(slot.get("Name"), str)
+            and isinstance(slot.get("MyAddress", ""), str)
+            for slot in slots
+        ):
+            continue
         if (
             len({s.get("Name") for s in slots}) != len(slots)
             or len({s.get("MyAddress") for s in slots}) != 1

@@ -251,6 +251,13 @@ def slurm_node_inventory(
     transport: Transport, executable: str
 ) -> tuple[NodeCpuInfo, ...]:
     """Read configured node resources without depending on Slurm's JSON plugins."""
+    return tuple(node for node, _ in slurm_partition_nodes(transport, executable))
+
+
+def slurm_partition_nodes(
+    transport: Transport, executable: str
+) -> tuple[tuple[NodeCpuInfo, frozenset[str]], ...]:
+    """Keep partition membership alongside each scheduler-visible node."""
     output = _read(transport, (executable, "--details", "--oneliner", "show", "nodes"))
     nodes = []
     for line in output.splitlines():
@@ -288,22 +295,22 @@ def slurm_node_inventory(
             if all(value is not None and value > 0 for value in topology)
             else None
         )
-        nodes.append(
-            NodeCpuInfo(
-                name,
-                "node",
-                _name(fields.get("NodeHostName")),
-                state,
-                total,
-                allocated,
-                _idle(state, effective, allocated),
-                threads,
-                memory_total_bytes=_mib_bytes(fields.get("RealMemory")),
-                memory_allocated_bytes=_mib_bytes(fields.get("AllocMem")),
-                memory_free_bytes=_mib_bytes(fields.get("FreeMem")),
-                gpus=_slurm_gpu_inventory(fields),
-            )
+        partitions = frozenset(fields.get("Partitions", "").split(","))
+        node = NodeCpuInfo(
+            name,
+            "node",
+            _name(fields.get("NodeHostName")),
+            state,
+            total,
+            allocated,
+            _idle(state, effective, allocated),
+            threads,
+            memory_total_bytes=_mib_bytes(fields.get("RealMemory")),
+            memory_allocated_bytes=_mib_bytes(fields.get("AllocMem")),
+            memory_free_bytes=_mib_bytes(fields.get("FreeMem")),
+            gpus=_slurm_gpu_inventory(fields),
         )
+        nodes.append((node, partitions))
     return tuple(nodes)
 
 
