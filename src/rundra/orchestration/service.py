@@ -2903,7 +2903,8 @@ def _apply_bundle_journals(
                 "BUNDLED_TASK_SUCCEEDED" if code == 0 else "BUNDLED_TASK_FAILED"
             )
             continue
-        if task.id in journal_started:
+        # A START does not prove a Task is still alive after its worker exits.
+        if task.id in journal_started and observation.state not in _TERMINAL_STATES:
             tasks.append(replace(task, state=ExecutionState.RUNNING))
             native_states[task.id] = "BUNDLED_TASK_RUNNING"
             continue
@@ -2916,6 +2917,8 @@ def _apply_bundle_journals(
             continue
         if observation.state is ExecutionState.CANCELLED:
             tasks.append(replace(task, state=ExecutionState.CANCELLED))
+            # The worker's exit code is not an exit code for an unfinished Task.
+            exit_codes.pop(task.id, None)
             continue
         tasks.append(replace(task, state=ExecutionState.FAILED))
         exit_codes[task.id] = 125

@@ -4242,6 +4242,11 @@ Canonical event journals and PID-suffixed temporary summaries may be visible
 at the same time. Reconciliation merges identical Task facts idempotently and
 rejects only malformed identities or contradictory outcomes for the same Task
 attempt. For compact retries, a higher attempt supersedes lower attempts.
+For materialized worker pools, a durable Task finish retains its outcome.
+A start without a finish cannot keep a Task running after a confirmed terminal
+worker observation. An unfinished Task on a cancelled worker is cancelled
+without inheriting the worker's exit code. For other terminal worker outcomes,
+missing Task completion evidence is recorded as `BUNDLE_JOURNAL_MISSING`.
 
 Before a terminal short-circuit, status derives portable Run state from durable
 materialized Tasks or compact SQLite counts. A complete common Task-native

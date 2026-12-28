@@ -4,6 +4,9 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- Materialized worker pools reconcile Tasks with a start but no finish after
+  their Slurm worker exits, preserving any recorded Task outcomes. This clears
+  stale `RUNNING` states left by cancelled or failed workers.
 - `doctor --scheduler-probe --probe-gpu` checks NVIDIA hardware in a one-GPU
   Slurm allocation and can compare GPU visibility inside an existing image.
 - Slurm partition inventory reports all GRES groups, including mixed

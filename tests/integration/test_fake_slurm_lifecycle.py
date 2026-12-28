@@ -489,6 +489,82 @@ def test_bundled_array_reconciles_atomic_task_journals(tmp_path: Path) -> None:
     assert refreshed.run.state is ExecutionState.FAILED
 
 
+@pytest.mark.parametrize(
+    ("native_state", "worker_exit", "unfinished_state", "unfinished_exit"),
+    [
+        ("CANCELLED by 501", "0:15", ExecutionState.CANCELLED, None),
+        ("FAILED", "15:0", ExecutionState.FAILED, 125),
+        ("COMPLETED", "0:0", ExecutionState.FAILED, 125),
+    ],
+)
+def test_terminal_bundle_worker_clears_start_without_finish(
+    tmp_path: Path,
+    native_state: str,
+    worker_exit: str,
+    unfinished_state: ExecutionState,
+    unfinished_exit: int | None,
+) -> None:
+    service, transport, store = _service(
+        tmp_path,
+        deque(
+            [
+                (0, "MaxArraySize = 1001\n", ""),
+                (0, "", ""),
+                (0, "", ""),
+                (0, "42\n", ""),
+            ]
+        ),
+    )
+    request = replace(
+        _request(tmp_path, seeds=(10, 11, 12, 13, 14)),
+        max_concurrent_jobs=2,
+    )
+    submitted = service.submit_one(request).record
+    lifecycle = SchedulerLifecycleService(
+        store=store,
+        scheduler=service._scheduler,
+        transport=transport,
+        clock=lambda: _NOW,
+    )
+    journals = (
+        "RUNDRA_TASK_EVENTS\t1\n"
+        "START\ttask_000000\t1\tnode01\n"
+        "START\ttask_000001\t1\tnode02\n"
+        "FINISH\ttask_000001\t0\t2\tnode02\n"
+    )
+    transport.outcomes.extend(
+        (
+            (0, "42_0|RUNNING|N/A|node01|\n42_1|RUNNING|N/A|node02|\n", ""),
+            (0, journals, ""),
+        )
+    )
+    running = lifecycle.refresh(submitted)
+    assert running.run.tasks[0].state is ExecutionState.RUNNING
+    assert running.run.tasks[1].state is ExecutionState.SUCCEEDED
+
+    accounting = "".join(
+        f"42_{index}|{native_state}|{worker_exit}|2026-08-15T10:00:00|"
+        f"2026-08-15T10:01:00|node0{index + 1}|\n"
+        for index in range(2)
+    )
+    transport.outcomes.extend(((0, "", ""), (0, accounting, ""), (0, journals, "")))
+    reconciled = lifecycle.refresh(running)
+
+    assert [task.state for task in reconciled.run.tasks] == [
+        unfinished_state,
+        ExecutionState.SUCCEEDED,
+        unfinished_state,
+        unfinished_state,
+        unfinished_state,
+    ]
+    assert reconciled.run.state is unfinished_state
+    assert reconciled.task_exit_codes.get(reconciled.run.tasks[0].id) == unfinished_exit
+    assert reconciled.task_exit_codes[reconciled.run.tasks[1].id] == 0
+    assert reconciled.scheduler_metadata["active_workers"] == 0
+    assert reconciled.scheduler_metadata["running_tasks"] == 0
+    assert store.load(reconciled.run.id) == reconciled
+
+
 def test_dependency_pending_bundle_without_journals_remains_queued(
     tmp_path: Path,
 ) -> None:
