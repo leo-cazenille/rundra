@@ -4,6 +4,14 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+- Campaigns serialize lifecycle operations and check assignments on resume.
+  Stopped submissions no longer wait indefinitely. Selective fetches skip
+  unselected launches and purge checks every child before deleting outputs.
+- Campaign waits honor the query failure limit. Sparse retries check compact
+  Task state and image identity before creating a new Run.
+- Automatic placement checks whole allocations, partition walltime and
+  Slurm node CPU, RAM and GPU headroom. See
+  [campaign recovery and placement](docs/campaign-recovery.md).
 - Worker pools retain completed Task results, keep delayed scheduler accounting
   nonterminal, and wait for every worker to finish publishing results. Compact
   preparation failures close blocked Tasks in SQLite.

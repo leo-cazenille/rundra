@@ -36,6 +36,13 @@ jobs:
           tags: rundra-slurm-system:ci
           cache-from: type=gha,scope=docker-slurm-system
           cache-to: type=gha,mode=max,scope=docker-slurm-system
+      - name: Exercise campaign recovery and capacity faults without a scheduler
+        run: >-
+          uv run --locked pytest -q
+          tests/unit/cli/test_campaign_reliability.py
+          tests/unit/cli/test_placement_reliability.py
+          tests/unit/persistence/test_retry_selection.py
+          tests/integration/test_worker_shard_recovery.py
       - name: Run Docker campaign system test
         run: tools/run_docker_slurm_system_tests.sh
         env:
