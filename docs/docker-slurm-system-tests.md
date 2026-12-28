@@ -91,6 +91,14 @@ not a production Slurm deployment example; production cgroup-v2 deployments
 should run `slurmd` from systemd with delegation. The privileged variant is
 manual-only and is intentionally excluded from default and scheduled CI.
 
+Both probes run through Rundra as the same user with the same Apptainer image,
+seed and 128 MiB allocation. The control must complete successfully before the
+pressure probe attempts one 256 MiB read from `/dev/zero`. Both Slurm and
+Rundra must report `OUT_OF_MEMORY`; a timeout or nonzero exit alone fails the
+check. Failure diagnostics include per-probe Run and status JSON, native job
+observations and task logs when available. Look for `cgroup probe:` in the
+logs for memory counters before pressure and, if the shell survives, afterward.
+
 Maintainers can run the same check on GitHub's rootful runner from **Actions >
 Docker Slurm cgroup system > Run workflow**. This workflow has only a
 `workflow_dispatch` trigger, checks for rootful cgroup v2 before cluster
