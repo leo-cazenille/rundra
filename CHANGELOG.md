@@ -4,6 +4,10 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-29
+
+### Campaigns and worker recovery
+
 - Campaigns serialize lifecycle operations and check assignments on resume.
   Stopped submissions no longer wait indefinitely. Selective fetches skip
   unselected launches and purge checks every child before deleting outputs.
@@ -23,6 +27,9 @@ All notable user-visible changes are recorded here.
 - Materialized worker pools reconcile Tasks with a start but no finish after
   their Slurm worker exits, preserving any recorded Task outcomes. This clears
   stale `RUNNING` states left by cancelled or failed workers.
+
+### Hardware and diagnostics
+
 - `doctor --scheduler-probe --probe-gpu` checks NVIDIA hardware in a one-GPU
   Slurm allocation and can compare GPU visibility inside an existing image.
 - Slurm partition inventory reports all GRES groups, including mixed
@@ -35,6 +42,15 @@ All notable user-visible changes are recorded here.
 - `list` and `inspect` show when Rundra last observed the saved scheduler
   state, or `unknown` when no timestamp was recorded. Neither command
   refreshes scheduler state.
+
+### Agent action required
+
+After upgrading, run `rundr version`, review `rundr agent-guide --topic upgrade`,
+refresh the managed instructions with `rundr agent-guide --write AGENTS.md`,
+and run `rundr doctor --agent codex --json` before submitting work. Recheck
+worker-pool plans that request multiple nodes or scheduler tasks per worker.
+Use `status` for current scheduler state, not the timestamp in `list` or
+`inspect`.
 
 ## [0.1.9] - 2026-11-30
 
