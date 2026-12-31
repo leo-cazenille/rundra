@@ -3025,7 +3025,39 @@ this execution-time identity.
 
 ---
 
+### Submission and recovery reliability
+
+An SSH client failure (including exit 255), interruption or timeout during
+scheduler dispatch is not proof of rejection. Persist an uncertain outcome
+and never automatically reissue the submission. Preparation uses a separate
+receipt under `preparation/submission-receipts` in the selected Run store.
+Run recovery must not substitute a builder ID for scientific job IDs. If
+only the former is recoverable, report `PREPARATION_ONLY` with that ID.
+Compact resolution checks root and worker IDs in the matching SQLite store.
+The operator-resolution receipt can be replayed after an interrupted JSON update.
+
+Campaign dispatch uses a durable reservation before entering SUBMITTING.
+An absent child record without proof of non-dispatch must not authorize
+another launch. Export manifests may add `campaign.missing_run_records`, an
+array of absent Run IDs for PENDING, FAILED or NOT_ATTEMPTED launches.
+`run_ids` identifies the Run records included in the archive. Retrieval
+coverage is scoped to the current complete or selective shard transaction.
+
+Working-tree previews and copies exclude the resolved nested Run store.
+Image cache receipt v2 binds a digest to device, inode, size and nanosecond
+change time. Legacy receipts fall back to measurement. The client setting
+`RUNDRA_VERIFY_IMAGES=always` disables the receipt shortcut.
+
 ## 36. SSH transport
+
+Noninteractive commands set BatchMode and ConnectTimeout (10 seconds).
+Transport calls have a 300-second ceiling, narrowed by a surrounding wait
+or placement observation deadline. Placement uses up to four concurrent
+observations and preserves candidate order. For nonzero Slurm signals the
+observation metadata adds integer `termination_signal` and string `native_exit`.
+Run scheduler metadata includes these for single observations, integer
+`termination_signal_<N>_jobs` counts by distinct scheduler ID for scientific
+observations, and `preparation_termination_signal` for signalled builder failures.
 
 The OpenSSH transport relies on normal user SSH configuration. Its constructor
 accepts one host or host alias and, optionally, an alternate `ssh` executable

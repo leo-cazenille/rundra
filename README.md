@@ -742,6 +742,66 @@ snapshot and the placement observations. `resume` therefore reuses the frozen
 targets and seed ranges rather than making a new placement decision. Automatic
 placement returns a `campaign_*` ID even when it selects one target.
 
+## Recovery and verification
+
+If SSH drops during submission, **do not repeat the launch**. The scheduler
+may have accepted the job even when the client received no reply. Preserve
+the Run ID and use the same persistent Run store for every command:
+
+```bash
+DATA_DIR="$PWD/.rundra-data"
+rundr resume "$RUN_ID" --data-dir "$DATA_DIR" --json
+rundr inspect "$RUN_ID" --data-dir "$DATA_DIR" --summary --json
+```
+
+Run recovery reconciles stored scheduler receipts and compact SQLite state;
+it never submits another job. If the result is `SUBMISSION_OUTCOME_UNKNOWN`,
+check with the scheduler operator before resolving. Only after establishing
+that the attempted job **was not submitted**, use:
+
+```bash
+rundr resolve-submission "$RUN_ID" --not-submitted --confirm "$RUN_ID" --data-dir "$DATA_DIR"
+```
+
+Preparation and scientific jobs have separate receipts. `PREPARATION_ONLY`
+means Rundra recovered a builder ID but has no scientific submission receipt.
+Inspect the preparation logs and scheduler state. After checking that there
+is no scientific submission, use `rundr cancel "$RUN_ID" --data-dir "$DATA_DIR"`
+to close this interrupted Run. Do not treat builder success as scientific success.
+
+Resume an interrupted campaign with its original campaign ID and inputs.
+A reservation that never reached dispatch can reuse its child Run ID. An
+already staged, interrupted child is closed as failed rather than overwriting
+its workspace. Ambiguous submissions still stop coordination. A campaign
+export retains launch states even for children that never created a Run;
+`manifest.json` lists those IDs in `campaign.missing_run_records`. A missing
+submitted Run is still an error.
+
+### Keeping inputs and evidence separate
+
+- Pass the same `--data-dir` to `plan` and `submit` for matching source
+  previews. Rundra excludes `.rundra-data` and the selected in-tree Run store
+  from working-tree snapshots and staging. Do not use the source root itself
+  as the Run store.
+- Previously cached SIFs with old receipts are measured again, not downloaded
+  merely because of the receipt version. New receipts track file identity,
+  size and change time. Set `RUNDRA_VERIFY_IMAGES=always` on the client to
+  require full hashing instead of relying on image receipts, including in
+  generated target preparation commands.
+- Shard coverage is verified per fetch. A previous successful retrieval
+  cannot supply coverage for a shard missing from the current request.
+
+### Remote monitoring
+
+SSH command execution uses batch mode, a 10-second connection timeout and a
+300-second command ceiling. Wait and await polling pass the remaining timeout
+budget to SSH. A client timeout does not cancel remote jobs. Automatic placement
+probes up to four eligible targets concurrently and retains candidate order.
+For a signalled Slurm job, inspect `record.scheduler_metadata` in the full
+`inspect --json` response. A native exit of `0:9` preserves exit code zero
+but also reports signal 9. Worker signal counts describe scheduler jobs, not
+the number of individual scientific Tasks killed.
+
 ## Everyday workflow
 
 Use `run` for short synchronous work. For long or remote experiments, submit
