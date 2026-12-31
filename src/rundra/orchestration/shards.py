@@ -95,11 +95,18 @@ def read_verified_shard_index(
 ) -> ShardIndex:
     """Verify a shard's whole-archive sidecar before reading its index."""
 
+    ensure_computation_host(hostname, controller_hostname=controller_hostname)
+    if not path.is_file() or path.is_symlink():
+        raise ShardError(f"Output shard is not a regular file: {path}")
     checksum = Path(f"{path}.sha256")
     try:
         if not checksum.is_file() or checksum.is_symlink():
             raise ShardError(f"Output shard checksum is missing: {checksum}")
-        fields = checksum.read_text(encoding="ascii").strip().split()
+        with checksum.open("r", encoding="ascii") as sidecar:
+            line = sidecar.read(4097)
+        if len(line) > 4096:
+            raise ShardError(f"Output shard checksum is invalid: {checksum}")
+        fields = line.strip().split()
     except OSError as error:
         raise ShardError(f"Could not read output shard checksum: {error}") from error
     if (
@@ -231,11 +238,25 @@ def extract_shard(
                     raise ShardError(f"Unsafe or missing shard member: {indexed.path}")
                 if member.size != indexed.size_bytes:
                     raise ShardError(f"Shard member size mismatch: {indexed.path}")
+                target = destination.joinpath(*indexed.path.parts)
+                _reject_parent_symlinks(destination, target.parent)
+                if target.is_symlink():
+                    raise ShardError("Shard member destination must not be a symlink")
+                if (
+                    target.is_file()
+                    and target.stat().st_size == indexed.size_bytes
+                    and target.stat().st_mode & 0o777 == 0o444
+                ):
+                    with target.open("rb") as existing:
+                        if (
+                            hashlib.file_digest(existing, "sha256").hexdigest()
+                            == indexed.sha256
+                        ):
+                            extracted.append(target)
+                            continue
                 stream = archive.extractfile(member)
                 if stream is None:
                     raise ShardError(f"Shard member cannot be read: {indexed.path}")
-                target = destination.joinpath(*indexed.path.parts)
-                _reject_parent_symlinks(destination, target.parent)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temporary: Path | None = None
                 try:

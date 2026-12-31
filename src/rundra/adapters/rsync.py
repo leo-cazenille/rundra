@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import secrets
 import shlex
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePath, PurePosixPath
@@ -454,7 +456,7 @@ class RsyncStager:
             prefix=".rundra-fetch-", dir=destination
         ) as temporary:
             incoming = Path(temporary)
-            fetched = self._fetch_copy(request, incoming)
+            fetched = self._fetch_copy(request, incoming, basis=destination)
             for source in _regular_files(incoming):
                 target = destination / source.relative_to(incoming)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -470,7 +472,9 @@ class RsyncStager:
                 )
             )
 
-    def _fetch_copy(self, request: FetchRequest, destination: Path) -> FetchResult:
+    def _fetch_copy(
+        self, request: FetchRequest, destination: Path, *, basis: Path | None = None
+    ) -> FetchResult:
         assert self._host is not None
         output_destination = destination / "output"
         logs_destination = destination / "logs"
@@ -487,6 +491,31 @@ class RsyncStager:
                     "Local retrieval destination is not a directory"
                 )
 
+        output_options = _basis_options(basis, "output")
+        # A flat shard directory has no basename collisions. A partial is a
+        # transfer basis only, never an artifact or a retrieval receipt.
+        partial: Path | None = None
+        if request.patterns and all(
+            re.fullmatch(
+                r"\.rundra-shards/(?:\*|[A-Za-z0-9_-][A-Za-z0-9_.-]*)\.(?:tar|sha256)",
+                pattern,
+            )
+            for pattern in request.patterns
+        ):
+            key = hashlib.sha256(
+                f"{self._host}\0{request.workspace.outputs}".encode()
+            ).hexdigest()
+            partial = (basis or destination) / f".rundra-partial-{key}"
+            partial.mkdir(mode=0o700, exist_ok=True)
+            info = partial.lstat()
+            if (
+                partial.is_symlink()
+                or not partial.is_dir()
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise RsyncRetrievalError("Unsafe partial shard directory")
+            output_options += ("--no-whole-file", f"--partial-dir={partial}")
         with tempfile.TemporaryDirectory(prefix="rundra-rsync-filters-") as temporary:
             filters = Path(temporary) / "filters"
             filters.write_text(
@@ -502,6 +531,7 @@ class RsyncStager:
                 "--prune-empty-dirs",
                 "--filter",
                 f"merge {filters}",
+                *output_options,
                 "--",
                 _remote_destination(
                     self._host, request.workspace.outputs, directory=True
@@ -509,17 +539,25 @@ class RsyncStager:
                 f"{output_destination}/",
             )
             self._retrieve(output_argv, tree="output")
+        if partial is not None:
+            try:
+                partial.rmdir()
+            except OSError:
+                # A different selection can have unfinished shards here.
+                pass
         self._retrieve_tree(
             self._host,
             request.workspace.logs,
             logs_destination,
             tree="logs",
+            basis=basis,
         )
         self._retrieve_tree(
             self._host,
             request.workspace.metadata,
             metadata_destination,
             tree="metadata",
+            basis=basis,
         )
         return FetchResult(
             _retrieved_artifacts(
@@ -615,6 +653,7 @@ class RsyncStager:
         destination: Path,
         *,
         tree: str,
+        basis: Path | None = None,
     ) -> None:
         self._retrieve(
             (
@@ -623,6 +662,7 @@ class RsyncStager:
                 "--no-links",
                 "--protect-args",
                 "--delay-updates",
+                *_basis_options(basis, tree),
                 "--",
                 _remote_destination(host, source, directory=True),
                 f"{destination}/",
@@ -680,6 +720,14 @@ def _validated_exclusions(patterns: tuple[str, ...]) -> tuple[str, ...]:
             )
         normalized.append(value)
     return with_default_sync_excludes(normalized)
+
+
+def _basis_options(basis: Path | None, tree: str) -> tuple[str, ...]:
+    if basis is None or not (basis / tree).is_dir():
+        return ()
+    # Copy, never hardlink. Rsync checks the sender's current contents even
+    # when size and mtime match. Stale local-only paths stay out of incoming.
+    return ("--checksum", f"--copy-dest={basis / tree}")
 
 
 def _fetch_filter_rules(patterns: tuple[str, ...]) -> tuple[str, ...]:
@@ -816,14 +864,12 @@ def _retrieved_artifacts(
     return tuple(sorted(artifacts, key=lambda artifact: str(artifact.path)))
 
 
-def _regular_files(root: Path) -> tuple[Path, ...]:
-    files: list[Path] = []
+def _regular_files(root: Path) -> Iterator[Path]:
     for path in root.rglob("*"):
         if path.is_symlink():
             raise RsyncRetrievalError("Retrieved trees must not contain symbolic links")
         if path.is_file():
-            files.append(path)
-    return tuple(files)
+            yield path
 
 
 def _log_task_id(path: Path) -> TaskId | None:

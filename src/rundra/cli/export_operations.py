@@ -4,10 +4,13 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import stat
 import tarfile
 import tempfile
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -50,31 +53,85 @@ class _DigestReader:
 @dataclass(slots=True)
 class _Bundle:
     archive: tarfile.TarFile
-    files: dict[str, dict[str, object]] = field(default_factory=dict)
+    catalog: sqlite3.Connection
+
+    def __post_init__(self) -> None:
+        self.catalog.execute(
+            "CREATE TABLE member(name TEXT PRIMARY KEY, size INTEGER, digest TEXT) WITHOUT ROWID"
+        )
+
+    def contains(self, name: str) -> bool:
+        return (
+            self.catalog.execute(
+                "SELECT 1 FROM member WHERE name=?", (name,)
+            ).fetchone()
+            is not None
+        )
 
     def add(self, name: str, stream: BinaryIO, size: int) -> None:
-        if name in self.files:
+        if self.contains(name):
             raise ValueError(f"Duplicate export member {name}")
         entry = tarfile.TarInfo(name)
         entry.mode = 0o600
         entry.size = size
         reader = _DigestReader(stream)
         self.archive.addfile(entry, reader)
-        self.files[name] = {"size_bytes": size, "sha256": reader.digest.hexdigest()}
+        # A writer never needs to look up previous tar headers.
+        self.archive.getmembers().clear()
+        self.catalog.execute(
+            "INSERT INTO member VALUES(?,?,?)", (name, size, reader.digest.hexdigest())
+        )
 
     def add_bytes(self, name: str, content: bytes) -> None:
         self.add(name, io.BytesIO(content), len(content))
 
     def add_json(self, name: str, value: object) -> None:
-        self.add_bytes(
-            name,
-            (
-                json.dumps(
-                    value, sort_keys=True, separators=(",", ":"), allow_nan=False
+        self.add_bytes(name, _json_bytes(value) + b"\n")
+
+    def add_index(
+        self,
+        name: str,
+        key: str,
+        items: Iterable[object],
+        fields: dict[str, object] | None = None,
+    ) -> None:
+        with tempfile.TemporaryFile() as document:
+            document.write(b"{" + _json_bytes(key) + b":[")
+            for number, item in enumerate(items):
+                if number:
+                    document.write(b",")
+                document.write(_json_bytes(item))
+            document.write(b"]")
+            for label, value in sorted((fields or {}).items()):
+                document.write(b"," + _json_bytes(label) + b":" + _json_bytes(value))
+            document.write(b"}\n")
+            size = document.tell()
+            document.seek(0)
+            self.add(name, document, size)
+
+    def manifest(self, fields: dict[str, object]) -> None:
+        with tempfile.TemporaryFile() as document:
+            document.write(b'{"files":{')
+            for number, (name, size, digest) in enumerate(
+                self.catalog.execute("SELECT * FROM member ORDER BY name")
+            ):
+                if number:
+                    document.write(b",")
+                document.write(
+                    _json_bytes(name)
+                    + b":"
+                    + _json_bytes({"size_bytes": size, "sha256": digest})
                 )
-                + "\n"
-            ).encode("utf-8"),
-        )
+            document.write(b"}," + _json_bytes(fields)[1:] + b"\n")
+            length = document.tell()
+            document.seek(0)
+            self.add("manifest.json", document, length)
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
 
 
 def export_operation(
@@ -121,18 +178,7 @@ def export_operation(
                     for item in campaign.launches
                 ],
             }
-        records = []
-        for run_id in selectors:
-            record, error = _load_record(run_id, store)
-            if error is not None:
-                if error.code == "RUN_NOT_FOUND" and run_id in optional_records:
-                    missing_records.append(run_id)
-                    continue
-                return OperationResult.failure("export", error)
-            assert record is not None
-            records.append(record)
-        if campaign_summary is not None and missing_records:
-            campaign_summary["missing_run_records"] = missing_records
+        exported_ids: list[str] = []
         target = resolve_write_destination(destination)
         if target.exists() or target.is_symlink():
             raise FileExistsError("Export destination already exists")
@@ -142,25 +188,37 @@ def export_operation(
             dir=target.parent, prefix=".rundra-export-", delete=False
         ) as stream:
             temporary_path = Path(stream.name)
-            with tarfile.open(fileobj=stream, mode="w:gz") as archive:
-                bundle = _Bundle(archive)
+            with (
+                closing(sqlite3.connect("")) as catalog,
+                tarfile.open(fileobj=stream, mode="w:gz") as archive,
+            ):
+                bundle = _Bundle(archive, catalog)
                 if include_usage:
                     archive_usage(selector, data_dir, bundle.add_json)
-                for record in records:
+                for run_id in selectors:
+                    record, error = _load_record(run_id, store)
+                    if error is not None:
+                        if error.code == "RUN_NOT_FOUND" and run_id in optional_records:
+                            missing_records.append(run_id)
+                            continue
+                        return OperationResult.failure("export", error)
+                    assert record is not None
+                    exported_ids.append(str(record.run.id))
                     result_count += _add_run(bundle, record, data_dir, include_results)
                     if include_hardware:
                         _add_hardware(bundle, record)
-                bundle.add_json(
-                    "manifest.json",
+                    del record
+                if campaign_summary is not None and missing_records:
+                    campaign_summary["missing_run_records"] = missing_records
+                bundle.manifest(
                     {
                         "format_version": 1,
                         "kind": "rundra_export",
                         "selector": selector,
-                        "run_ids": [str(item.run.id) for item in records],
+                        "run_ids": exported_ids,
                         "campaign": campaign_summary,
                         "results_included": include_results,
-                        "files": dict(bundle.files),
-                    },
+                    }
                 )
             stream.flush()
             os.fsync(stream.fileno())
@@ -168,7 +226,8 @@ def export_operation(
             digest = hashlib.file_digest(payload, "sha256").hexdigest()
         os.link(temporary_path, target)
         return OperationResult.success(
-            "export", ExportValue(selector, target, len(records), result_count, digest)
+            "export",
+            ExportValue(selector, target, len(exported_ids), result_count, digest),
         )
     except FileExistsError as error:
         return OperationResult.failure(
@@ -181,6 +240,7 @@ def export_operation(
     except (
         OSError,
         RuntimeError,
+        sqlite3.Error,
         RunStoreError,
         ValueError,
         tarfile.TarError,
@@ -205,14 +265,12 @@ def _add_run(
     bundle: _Bundle, record: RunRecord, data_dir: Path, include_results: bool
 ) -> int:
     prefix = f"runs/{record.run.id}"
-    config_files: set[str] = set()
 
     def add_config(content: str) -> str:
         data = content.encode("utf-8")
         name = f"configs/{hashlib.sha256(data).hexdigest()}.yaml"
-        if name not in config_files:
+        if not bundle.contains(f"{prefix}/{name}"):
             bundle.add_bytes(f"{prefix}/{name}", data)
-            config_files.add(name)
         return name
 
     task_document = record_to_dict(record)
@@ -220,23 +278,28 @@ def _add_run(
     if record.is_compact:
         inputs = RetainedInputs(record)
         assert record.task_space is not None
-        parameters = []
-        for index in range(record.task_space.parameter_set_count):
-            config = inputs.compact_config(index)
-            parameters.append(
-                {
+        count = record.task_space.parameter_set_count
+
+        def parameters() -> Iterator[dict[str, object]]:
+            for index in range(count):
+                config = inputs.compact_config(index)
+                yield {
                     "ordinal": index,
                     "config": add_config(config.config.content),
                     "parameter_set": _parameter_document(config.parameter_set),
                 }
-            )
-        task_table: object = {
-            "task_space": task_document["task_space"],
-            "parameters": parameters,
-        }
+
+        bundle.add_index(
+            f"{prefix}/tasks.json",
+            "parameters",
+            parameters(),
+            {"task_space": task_document["task_space"]},
+        )
     else:
-        task_table = {
-            "tasks": [
+        bundle.add_index(
+            f"{prefix}/tasks.json",
+            "tasks",
+            (
                 {
                     "task_id": str(task.id),
                     "seed": task.seed,
@@ -245,9 +308,9 @@ def _add_run(
                     "parameter_set": _parameter_document(task.parameter_set),
                 }
                 for task in record.run.tasks
-            ]
-        }
-    bundle.add_json(f"{prefix}/tasks.json", task_table)
+            ),
+        )
+    del task_document
     preparation = record.preparation
     parent_id = record.scheduler_metadata.get("retry_parent_run_id")
     bundle.add_json(
@@ -284,7 +347,12 @@ def _add_run(
     if parent_id is not None:
         lineage = data_dir / LINEAGE_DIRECTORY / f"{record.run.id}.json"
         if lineage.is_file() and not lineage.is_symlink():
-            bundle.add_bytes(f"{prefix}/retry-lineage.json", lineage.read_bytes())
+            with lineage.open("rb") as source:
+                bundle.add(
+                    f"{prefix}/retry-lineage.json",
+                    source,
+                    os.fstat(source.fileno()).st_size,
+                )
     artifacts = tuple(
         item
         for item in record.artifacts
@@ -313,41 +381,42 @@ def _add_run(
         if record.retrieval_destination is None
         else Path(record.retrieval_destination)
     )
-    result_index = []
-    included: set[str] = set()
-    for item in sorted(artifacts, key=lambda artifact: str(artifact.path)):
-        path = Path(item.path)
-        relative = (
-            None
-            if root is None or not path.is_relative_to(root)
-            else path.relative_to(root)
-        )
-        member = None
-        if include_results and item.kind is ArtifactKind.RAW_RESULT:
-            if (
-                root is None
-                or relative is None
-                or not relative.parts
-                or ".." in relative.parts
-            ):
-                raise RetainedInputError(
-                    "A saved result is outside the recorded materialized destination"
-                )
-            member = f"results/{relative.as_posix()}"
-            if member not in included:
-                _add_result(bundle, f"{prefix}/{member}", root, relative, item)
-                included.add(member)
-        result_index.append(
-            {
+    included = 0
+
+    def result_rows() -> Iterator[dict[str, object]]:
+        nonlocal included
+        for item in sorted(artifacts, key=lambda artifact: str(artifact.path)):
+            path = Path(item.path)
+            relative = (
+                None
+                if root is None or not path.is_relative_to(root)
+                else path.relative_to(root)
+            )
+            member = None
+            if include_results and item.kind is ArtifactKind.RAW_RESULT:
+                if (
+                    root is None
+                    or relative is None
+                    or not relative.parts
+                    or ".." in relative.parts
+                ):
+                    raise RetainedInputError(
+                        "A saved result is outside the recorded materialized destination"
+                    )
+                member = f"results/{relative.as_posix()}"
+                if not bundle.contains(f"{prefix}/{member}"):
+                    _add_result(bundle, f"{prefix}/{member}", root, relative, item)
+                    included += 1
+            yield {
                 "kind": item.kind.value,
                 "task_id": None if item.task_id is None else str(item.task_id),
                 "path": None if relative is None else relative.as_posix(),
                 "size_bytes": item.size_bytes,
                 "member": member,
             }
-        )
-    bundle.add_json(f"{prefix}/results.json", {"artifacts": result_index})
-    return len(included)
+
+    bundle.add_index(f"{prefix}/results.json", "artifacts", result_rows())
+    return included
 
 
 def _add_result(
