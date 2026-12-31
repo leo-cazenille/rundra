@@ -15,6 +15,11 @@ from rundra.domain.states import (
     validate_execution_transition,
     validate_retrieval_transition,
 )
+from rundra.persistence.compact_poll import (
+    CompactPollStore,
+    has_table,
+    require_complete,
+)
 from rundra.persistence.errors import RunNotFoundError, RunStoreError
 
 _MAX_PAGE_SIZE = 1000
@@ -421,6 +426,15 @@ class SqliteTaskStore:
                 f"Could not initialize compact submission for Run {run_id}: {error}"
             ) from error
 
+    def polling(self, run_id: RunId) -> CompactPollStore:
+        return CompactPollStore(
+            lambda: self._open_existing(run_id), self.task_space(run_id).task_count
+        )
+
+    def require_assignments(self, run_id: RunId) -> None:
+        with self._open_existing(run_id) as connection:
+            require_complete(connection, self.task_space(run_id).task_count)
+
     def failed_coordinates(
         self, run_id: RunId, expected: TaskSpace
     ) -> tuple[TaskCoordinate, ...]:
@@ -430,9 +444,16 @@ class SqliteTaskStore:
                 raise RunStoreError(f"TaskSpace mismatch for Run {run_id}")
             with self._open_existing(run_id) as connection:
                 connection.execute("BEGIN")
+                query = (
+                    "SELECT SUM(n), (SELECT MIN(ordinal) FROM task_state), "
+                    "(SELECT MAX(ordinal) FROM task_state), "
+                    "SUM(n * (execution NOT IN (?, ?, ?))) FROM poll_total"
+                    if has_table(connection, "poll_total")
+                    else "SELECT COUNT(*), MIN(ordinal), MAX(ordinal), "
+                    "SUM(execution_state NOT IN (?, ?, ?)) FROM task_state"
+                )
                 count, first, last, unfinished = connection.execute(
-                    "SELECT COUNT(*), MIN(ordinal), MAX(ordinal), "
-                    "SUM(execution_state NOT IN (?, ?, ?)) FROM task_state",
+                    query,
                     (
                         ExecutionState.SUCCEEDED.value,
                         ExecutionState.FAILED.value,
@@ -513,6 +534,13 @@ class SqliteTaskStore:
         """Read optional, reconstructable transport state from the Task database."""
         try:
             with self._open_existing(run_id) as connection:
+                if has_table(connection, "poll_head"):
+                    payloads: dict[str, bytearray] = {}
+                    for name, body in connection.execute(
+                        "SELECT name,body FROM poll_piece ORDER BY name,offset"
+                    ):
+                        payloads.setdefault(name, bytearray()).extend(body)
+                    return {name: bytes(body) for name, body in payloads.items()}
                 present = connection.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='journal_cache'"
                 ).fetchone()
@@ -615,6 +643,29 @@ class SqliteTaskStore:
             raise RunStoreError(
                 f"Could not fail compact retrieval for Run {run_id}: {error}"
             ) from error
+
+    def known_result_shards(
+        self, run_id: RunId, selected: Sequence[TaskId]
+    ) -> tuple[str, ...]:
+        """Hints only: even a previously fetched shard must pass fresh verification."""
+        total = self.task_space(run_id).task_count
+        names: set[str] = set()
+        try:
+            with self._open_existing(run_id) as db:
+                db.execute("BEGIN")
+                if not has_table(db, "result_shard"):
+                    return ()
+                for task in selected:
+                    row = db.execute(
+                        "SELECT shard_name FROM result_shard WHERE ordinal=?",
+                        (self._task_ordinal(task, total),),
+                    ).fetchone()
+                    if not row:
+                        return ()
+                    names.add(row[0])
+        except sqlite3.Error as error:
+            raise RunStoreError("Could not read the compact shard index") from error
+        return tuple(sorted(names))
 
     def ingest_result_shards(
         self,
@@ -776,19 +827,18 @@ class SqliteTaskStore:
     def counts(self, run_id: RunId) -> TaskStateCounts:
         task_space = self.task_space(run_id)
         with self._open_existing(run_id) as connection:
-            stored = connection.execute("SELECT COUNT(*) FROM task_state").fetchone()[0]
-            execution_rows = connection.execute(
-                "SELECT execution_state, COUNT(*) FROM task_state GROUP BY execution_state"
-            )
-            retrieval_rows = connection.execute(
-                "SELECT retrieval_state, COUNT(*) FROM task_state GROUP BY retrieval_state"
+            rows = connection.execute(
+                "SELECT execution,retrieval,n FROM poll_total"
+                if has_table(connection, "poll_total")
+                else "SELECT execution_state,retrieval_state,COUNT(*) FROM task_state GROUP BY execution_state,retrieval_state"
             )
             execution = {state: 0 for state in ExecutionState}
             retrieval = {state: 0 for state in RetrievalState}
-            for value, count in execution_rows:
-                execution[ExecutionState(value)] = count
-            for value, count in retrieval_rows:
-                retrieval[RetrievalState(value)] = count
+            stored = 0
+            for state, result, count in rows:
+                execution[ExecutionState(state)] += count
+                retrieval[RetrievalState(result)] += count
+                stored += count
         implicit = task_space.task_count - stored
         execution[ExecutionState.CREATED] += implicit
         retrieval[RetrievalState.NOT_REQUESTED] += implicit

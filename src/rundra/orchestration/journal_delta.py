@@ -4,6 +4,7 @@ import base64
 import hashlib
 import re
 from collections.abc import Mapping
+from typing import BinaryIO
 
 from rundra.domain.models import Command
 from rundra.ports import Transport
@@ -50,7 +51,7 @@ done
 root=$1
 previous=$2
 shift 2
-emit() (
+emit() {
   path=$1
   name=${path##*/}
   # Keep the observed inode open across atomic file publication.
@@ -68,12 +69,33 @@ emit() (
     fi
   fi
   printf '%s\\t%s\\t%s\\t' "$name" "$offset" "$size"
+  if [ -n "${budget:-}" ]; then
+    length=$((size-offset))
+    if [ "$size" -eq "$offset" ] && [ -n "$old" ]; then
+      digest=$old_digest
+    else
+      digest=$(head -c "$size" -- "$file" | sha256sum)
+      digest=${digest%% *}
+    fi
+    printf '%s:' "$digest"
+    if [ "$length" -gt "$budget" ]; then
+      if [ "$offset" -eq 0 ]; then
+        suffix=$digest
+      else
+        suffix=$(dd if="$file" iflag=skip_bytes,count_bytes skip="$offset" count="$length" status=none | sha256sum)
+      fi
+      printf '%s:\\n' "${suffix%% *}"
+      return 0
+    fi
+    budget=$((budget-length))
+    printf ':'
+  fi
   if [ "$size" -gt "$offset" ]; then
     dd if="$file" iflag=skip_bytes,count_bytes skip="$offset" count="$((size-offset))" status=none |
       base64 -w0
   fi
   printf '\\n'
-)
+}
 """
     + COMPACT_JOURNAL_SELECTION
 )
@@ -140,3 +162,127 @@ def read_journal_delta(
 
 def _valid_name(name: str) -> bool:
     return _NAME.fullmatch(name) is not None
+
+
+_BLOCK_BYTES = 2 * 1024**2
+_RANGE = """dd if="$1" iflag=skip_bytes,count_bytes skip="$2" count="$3" status=none | base64 -w0"""
+
+
+class JournalUnavailable(ValueError):
+    """Retryable failure while obtaining one consistent journal snapshot."""
+
+
+def _read_range(
+    transport: Transport,
+    path: str,
+    start: int,
+    size: int,
+    expected: str,
+    spool: BinaryIO,
+) -> None:
+    digest = hashlib.sha256()
+    while start < size:
+        length = min(size - start, _BLOCK_BYTES)
+        result = transport.run(
+            Command(
+                (
+                    "/bin/sh",
+                    "-c",
+                    _RANGE,
+                    "rundra-journal-range",
+                    path,
+                    str(start),
+                    str(length),
+                )
+            )
+        )
+        if result.exit_code:
+            raise JournalUnavailable(
+                f"Journal range read failed with exit code {result.exit_code}"
+            )
+        data = base64.b64decode(result.stdout, validate=True)
+        if len(data) != length:
+            raise JournalUnavailable("Journal was truncated while reading")
+        spool.write(data)
+        digest.update(data)
+        start += length
+    if digest.hexdigest() != expected:
+        raise JournalUnavailable("Journal was replaced while reading")
+
+
+def read_poll_delta(
+    transport: Transport,
+    root: str,
+    references: tuple[str, ...],
+    previous: Mapping[str, tuple[int, str]],
+    spool: BinaryIO,
+) -> tuple[dict[str, tuple[int, str]], bool] | None:
+    """Write verified suffixes in header order. Never mix old lanes and aggregates."""
+    known = "\n".join(
+        f"{name}\t{size}\t{digest}"
+        for name, (size, digest) in previous.items()
+        if _valid_name(name) and size >= 0 and re.fullmatch("[0-9a-f]{64}", digest)
+    )
+    if len(known) > 64 * 1024:
+        known = ""
+    result = transport.run(
+        Command(
+            (
+                "/bin/sh",
+                "-c",
+                f"budget={_BLOCK_BYTES}\n" + _READ_DELTAS,
+                "rundra-journal-delta",
+                root,
+                known or "-",
+                *references,
+            )
+        )
+    )
+    if result.exit_code == 66:
+        return None
+    if result.exit_code:
+        raise JournalUnavailable(
+            f"Target transport command failed with exit code {result.exit_code} while reading compact bundled Task journals; the Run was not cancelled and may still be active"
+        )
+    heads: dict[str, tuple[int, str]] = {}
+    parts: dict[str, tuple[int, str, str]] = {}
+    reset = not previous
+    for line in result.stdout.splitlines():
+        name, raw_offset, raw_size, payload = line.split("\t")
+        if not _valid_name(name) or name in heads:
+            raise ValueError("Invalid compact journal name")
+        digest, remote, inline = payload.split(":", 2)
+        offset, size = int(raw_offset), int(raw_size)
+        old_size, old_digest = previous.get(name, (0, ""))
+        if (
+            not 0 <= offset <= size
+            or (offset and offset != old_size)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or (offset and offset == size and digest != old_digest)
+            or (remote and (inline or not re.fullmatch("[0-9a-f]{64}", remote)))
+        ):
+            raise ValueError("Invalid compact journal cursor")
+        reset |= offset != old_size
+        heads[name] = (size, digest)
+        parts[name] = (offset, remote, inline)
+    reset |= not previous.keys() <= heads.keys()
+    if reset and any(offset for offset, _, _ in parts.values()):
+        fresh = read_poll_delta(transport, root, references, {}, spool)
+        return fresh
+    for name, (offset, remote, inline) in parts.items():
+        size, digest = heads[name]
+        if remote:
+            _read_range(transport, f"{root}/{name}", offset, size, remote, spool)
+        else:
+            data = base64.b64decode(inline, validate=True)
+            if len(data) != size - offset or (
+                not offset and hashlib.sha256(data).hexdigest() != digest
+            ):
+                raise JournalUnavailable("Journal changed while reading")
+            spool.write(data)
+        if size > offset:
+            spool.seek(-1, 1)
+            if spool.read(1) != b"\n":
+                # A non-delimited final record must be read again before appending.
+                heads[name] = (size, "")
+    return heads, reset

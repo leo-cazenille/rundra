@@ -4,13 +4,14 @@ import hashlib
 import json
 import os
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from math import ceil
 from pathlib import Path, PurePath, PurePosixPath
+from tempfile import TemporaryFile
 from time import monotonic, sleep
-from typing import cast
+from typing import BinaryIO, cast
 
 from rundra.deadlines import command_deadline, deadline_after
 from rundra.domain.mappings import ArrayTaskMapping
@@ -43,7 +44,8 @@ from rundra.execution_diagnostics import required_outputs_command
 from rundra.orchestration.hardware import record_task_hardware_command
 from rundra.orchestration.journal_delta import (
     COMPACT_JOURNAL_SELECTION,
-    read_journal_delta,
+    JournalUnavailable,
+    read_poll_delta,
 )
 from rundra.orchestration.models import (
     SCHEDULER_ARRAY,
@@ -56,6 +58,7 @@ from rundra.orchestration.planner import (
     create_sweep_plan,
     create_task_subset_plan,
 )
+from rundra.orchestration.polling import PollCadence
 from rundra.orchestration.preparation import (
     RemotePreparationSpec,
     build_remote_preparation_command,
@@ -66,12 +69,13 @@ from rundra.orchestration.routing import route_scheduler_resources
 from rundra.orchestration.shards import read_verified_shard_index
 from rundra.orchestration.task_usage import measure_task_command
 from rundra.persistence.base import CompactRunStore, RunStore
+from rundra.persistence.compact_poll import Fact, Sample
 from rundra.persistence.errors import RunStoreError
 from rundra.persistence.submission_store import (
     SubmissionReceiptOutcome,
     SubmissionReceiptStore,
 )
-from rundra.persistence.task_store import SqliteTaskStore, TaskState
+from rundra.persistence.task_store import SqliteTaskStore
 from rundra.ports import (
     AllocationScratch,
     ArrayScheduler,
@@ -481,6 +485,7 @@ class SchedulerLifecycleService:
         timeout: float | None = None,
         poll_interval: float = 2.0,
         query_failure_limit: int = _DEFAULT_QUERY_FAILURE_LIMIT,
+        adaptive: bool = False,
     ) -> RunRecord:
         """Poll until terminal, leaving an active Run intact on client timeout."""
         _require_record(record)
@@ -494,6 +499,7 @@ class SchedulerLifecycleService:
         query_deadline = deadline_after(timeout)
         current = record
         consecutive_query_failures = 0
+        cadence = PollCadence(poll_interval, adaptive)
         self._report_wait(current)
         while current.run.state not in _TERMINAL_STATES:
             previous = _progress_state(current)
@@ -543,7 +549,7 @@ class SchedulerLifecycleService:
                         ),
                         run_id=record.run.id,
                     ) from error
-                delay = float(poll_interval)
+                delay = cadence.retry_delay(consecutive_query_failures)
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - now))
                 self._sleeper(delay)
@@ -566,7 +572,18 @@ class SchedulerLifecycleService:
                     message=f"Run {record.run.id} did not finish before the wait timeout",
                     run_id=record.run.id,
                 )
-            delay = float(poll_interval)
+            progress_counts = (
+                self._task_store.counts(current.run.id).execution
+                if adaptive and self._task_store is not None and current.is_compact
+                else None
+            )
+            delay = cadence.next_delay(
+                (
+                    _progress_state(current),
+                    progress_counts,
+                    current.scheduler_metadata.get("running_tasks"),
+                )
+            )
             if deadline is not None:
                 delay = min(delay, max(0.0, deadline - now))
             self._sleeper(delay)
@@ -1042,7 +1059,7 @@ class OrchestrationService:
                 if receipt.format_version == 3 and self._task_store is not None:
                     try:
                         scheduler_job_ids = self._task_store.submission_job_ids(run_id)
-                        self._task_store.all_states(run_id)
+                        self._task_store.require_assignments(run_id)
                         if scheduler_job_ids:
                             receipt = self._submission_receipts.complete_compact(
                                 receipt,
@@ -1104,7 +1121,7 @@ class OrchestrationService:
                         message=f"Run {run_id} compact receipt does not match its sidecar",
                         run_id=run_id,
                     )
-                self._task_store.all_states(run_id)
+                self._task_store.require_assignments(run_id)
                 if not record.is_compact:
                     assert receipt.execution_strategy is not None
                     assert receipt.retrieval_policy is not None
@@ -1937,7 +1954,7 @@ class OrchestrationService:
                 progress=self._progress,
                 task_store=self._task_store,
             )
-            record = lifecycle.wait(record)
+            record = lifecycle.wait(record, adaptive=record.is_compact)
             command_result = None
             if len(units) == 1:
                 assert task_native_ids is not None
@@ -2465,13 +2482,11 @@ def _compact_observed_record(
         raise ValueError("Compact Run is missing TaskSpace persistence metadata")
     if record.task_state_store.name != task_store.path(record.run.id).name:
         raise ValueError("Compact Run references another Task state sidecar")
+    task_count = record.task_space.task_count
     record = _stamp_scheduler_observation(record, observed_at)
-    states = task_store.all_states(record.run.id)
-    reference_ids = tuple(
-        dict.fromkeys(
-            state.scheduler_id for state in states if state.scheduler_id is not None
-        )
-    )
+    polls = task_store.polling(record.run.id)
+    snapshot = polls.snapshot()
+    reference_ids = snapshot.workers
     if not reference_ids:
         raise ValueError("Compact Run has no scheduler Task identities")
     references = tuple(SchedulerReference(value) for value in reference_ids)
@@ -2481,64 +2496,78 @@ def _compact_observed_record(
         observation.reference.native_id: observation
         for observation in scheduler_observations
     }
-    started, finished = _compact_bundle_events(
-        record, reference_ids, transport, task_store
-    )
-    updated_states: list[TaskState] = []
-    for state in states:
-        if state.execution_state in _TERMINAL_STATES:
-            updated_states.append(state)
-            continue
-        assert state.scheduler_id is not None
-        observation = by_native[state.scheduler_id]
-        task_id = state.coordinate.task_id
-        finish = finished.get(task_id)
-        start = started.get(task_id)
-        attempt = state.attempt
-        if finish is not None:
-            attempt = finish[0]
-        elif start is not None:
-            attempt = start[0]
-        execution, native_state, code = _bundle_task_outcome(
-            state.execution_state,
-            observation,
-            started=start is not None,
-            code=finish[1] if finish is not None else None,
-            compact=True,
+    status_value = record.scheduler_metadata.get("bundle_status_root")
+    if type(status_value) is not str or not status_value.startswith("/"):
+        raise ValueError("Compact worker-pool Run has no bundle status root")
+    if transport is None:
+        raise ValueError("Compact worker-pool reconciliation requires transport")
+
+    def resolve(
+        current: ExecutionState, native_id: str, started: bool, code: int | None
+    ) -> tuple[ExecutionState, str, int | None]:
+        return _bundle_task_outcome(
+            current, by_native[native_id], started=started, code=code, compact=True
         )
-        updated_states.append(
-            replace(
-                state,
-                execution_state=execution,
-                native_state=native_state,
-                exit_code=code,
-                attempt=attempt,
+
+    with TemporaryFile() as spool:
+        delta = None
+        try:
+            if getattr(transport, "supports_incremental_journals", False) is True:
+                delta = read_poll_delta(
+                    transport, status_value, reference_ids, snapshot.cursors, spool
+                )
+            if delta is None:
+                spool.write(
+                    _full_compact_journal_text(
+                        transport, status_value, reference_ids
+                    ).encode()
+                )
+        except (JournalUnavailable, OSError, TimeoutError) as error:
+            raise OrchestrationError(
+                code=_BUNDLE_JOURNAL_READ_UNAVAILABLE,
+                message=str(error),
+                run_id=record.run.id,
+            ) from error
+        cursors, reset = delta if delta is not None else ({}, True)
+        sizes = (
+            tuple(
+                size - (0 if reset else snapshot.cursors.get(name, (0, ""))[0])
+                for name, (size, _) in cursors.items()
             )
+            if delta is not None
+            else (spool.tell(),)
         )
-    task_store.update_batch(record.run.id, tuple(updated_states))
+        spool.seek(0)
+        sample = polls.apply(
+            snapshot,
+            {
+                key: (value.state.value, value.native_state)
+                for key, value in by_native.items()
+            },
+            _journal_facts(spool, sizes, task_count),
+            resolve,
+            cursors,
+            spool,
+            reset=reset,
+        )
+    counts = task_store.counts(record.run.id).execution
     worker_states = tuple(observation.state for observation in scheduler_observations)
     scheduler_metadata = dict(record.scheduler_metadata)
     _record_signals(scheduler_metadata, scheduler_observations)
     execution_state = _bundle_run_state(
         record.run.state,
-        tuple(state.execution_state for state in updated_states),
+        tuple(state for state, n in counts.items() if n),
         worker_states,
         scheduler_metadata,
     )
-    scheduler_metadata["running_tasks"] = sum(
-        state.execution_state is ExecutionState.RUNNING for state in updated_states
-    )
+    scheduler_metadata["running_tasks"] = counts[ExecutionState.RUNNING]
     scheduler_metadata["active_workers"] = sum(
         observation.state is ExecutionState.RUNNING
         for observation in scheduler_observations
     )
     scheduler_metadata.pop("throughput_tasks_per_second", None)
     scheduler_metadata.pop("eta_seconds", None)
-    estimate = _progress_estimate(
-        len(updated_states),
-        tuple(value[1] for value in started.values()),
-        tuple(value[2] for value in finished.values()),
-    )
+    estimate = _estimate_from_sample(task_count, sample)
     if estimate is not None:
         (
             scheduler_metadata["throughput_tasks_per_second"],
@@ -2559,17 +2588,14 @@ def _compact_observed_record(
             observation.native_state for observation in scheduler_observations
         )
     )
-    task_native_state = _aggregate_native_counts(
-        {
-            value: sum(item.native_state == value for item in updated_states)
-            for value in {item.native_state for item in updated_states}
-        }
-    )
-    if execution_state not in _TERMINAL_STATES or any(
+    task_native_state = None
+    if execution_state in _TERMINAL_STATES and not any(
         state in {ExecutionState.FAILED, ExecutionState.CANCELLED}
         for state in worker_states
     ):
-        task_native_state = ""
+        task_native_state = _aggregate_native_counts(
+            task_store.native_state_counts(record.run.id)
+        )
     terminal = execution_state in _TERMINAL_STATES
     return replace(
         record,
@@ -2588,46 +2614,6 @@ def _compact_observed_record(
         ),
         scheduler_metadata=scheduler_metadata,
     )
-
-
-def _compact_bundle_events(
-    record: RunRecord,
-    reference_ids: tuple[str, ...],
-    transport: Transport | None,
-    task_store: SqliteTaskStore,
-) -> tuple[
-    dict[TaskId, tuple[int, int, str]],
-    dict[TaskId, tuple[int, int, int, str]],
-]:
-    status_value = record.scheduler_metadata.get("bundle_status_root")
-    if type(status_value) is not str or not status_value.startswith("/"):
-        raise ValueError("Compact worker-pool Run has no bundle status root")
-    if transport is None:
-        raise ValueError("Compact worker-pool reconciliation requires transport")
-    previous: dict[str, bytes] = {}
-    snapshot = None
-    if getattr(transport, "supports_incremental_journals", False) is True:
-        try:
-            previous = task_store.journal_cache(record.run.id)
-        except RunStoreError:
-            pass
-        else:
-            snapshot = read_journal_delta(
-                transport, status_value, reference_ids, previous
-            )
-    if snapshot is None:
-        journal_text = _full_compact_journal_text(
-            transport, status_value, reference_ids
-        )
-    else:
-        journal_text = b"".join(snapshot.values()).decode("utf-8", errors="replace")
-    started, finished = _parse_compact_journal_text(record, journal_text)
-    if snapshot is not None and snapshot != previous:
-        try:
-            task_store.replace_journal_cache(record.run.id, snapshot)
-        except RunStoreError:
-            pass
-    return started, finished
 
 
 def _full_compact_journal_text(
@@ -2651,7 +2637,7 @@ def _full_compact_journal_text(
         )
     )
     if result.exit_code != 0:
-        raise ValueError(
+        raise JournalUnavailable(
             "Target transport command failed with exit code "
             f"{result.exit_code} while reading compact bundled Task journals; "
             "the Run was not cancelled and may still be active"
@@ -2659,83 +2645,48 @@ def _full_compact_journal_text(
     return result.stdout
 
 
-def _parse_compact_journal_text(
-    record: RunRecord, journal_text: str
-) -> tuple[dict[TaskId, tuple[int, int, str]], dict[TaskId, tuple[int, int, int, str]]]:
-    assert record.task_space is not None
-    started: dict[TaskId, tuple[int, int, str]] = {}
-    finished: dict[TaskId, tuple[int, int, int, str]] = {}
-    for line in journal_text.splitlines():
-        fields = line.split("\t")
-        if fields in (
-            ["RUNDRA_TASK_EVENTS", "1"],
-            ["RUNDRA_TASK_EVENTS", "2"],
-        ):
-            continue
-        if len(fields) in {4, 5} and fields[0] == "START":
-            task_id = TaskId(fields[1])
+def _journal_facts(
+    data: BinaryIO, sizes: tuple[int, ...], total: int
+) -> Iterator[Fact]:
+    """Parse each lane separately, including legacy files without a final newline."""
+    for remaining in sizes:
+        while remaining:
+            line = data.readline(min(remaining, 65537))
+            if not line or len(line) > 65536:
+                raise ValueError("Invalid compact journal record length")
+            remaining -= len(line)
+            fields = line.decode("utf-8").rstrip("\r\n").split("\t")
+            if fields in (["RUNDRA_TASK_EVENTS", "1"], ["RUNDRA_TASK_EVENTS", "2"]):
+                continue
+            if len(fields) in (4, 5) and fields[0] == "START":
+                task_id = TaskId(fields[1])
+                kind = "START"
+                attempt = int(fields[2]) if len(fields) == 5 else 0
+                code = None
+                stamp, node = int(fields[-2]), fields[-1]
+            elif len(fields) in (5, 6) and fields[0] == "FINISH":
+                task_id = TaskId(fields[1])
+                kind = "FINISH"
+                attempt = int(fields[2]) if len(fields) == 6 else 0
+                code = int(fields[-3])
+                stamp, node = int(fields[-2]), fields[-1]
+            elif len(fields) == 2:
+                task_id = TaskId(fields[0])
+                kind = "legacy"
+                attempt = 0
+                code = int(fields[1])
+                stamp, node = 0, "unknown"
+            else:
+                raise ValueError("Compact bundled Task journal is malformed")
             ordinal = int(task_id.value.removeprefix("task_"))
-            attempt = int(fields[2]) if len(fields) == 5 else 0
-            timestamp_index = 3 if len(fields) == 5 else 2
-            if ordinal >= record.task_space.task_count or attempt < 0:
-                raise ValueError("Compact Task START event is invalid")
-            start_event = (
-                attempt,
-                int(fields[timestamp_index]),
-                fields[timestamp_index + 1],
-            )
-            previous_start = started.get(task_id)
             if (
-                previous_start is not None
-                and start_event[0] == previous_start[0]
-                and start_event != previous_start
-            ):
-                raise ValueError("Compact Task START events conflict")
-            if previous_start is None or start_event[0] > previous_start[0]:
-                started[task_id] = start_event
-            continue
-        if len(fields) in {5, 6} and fields[0] == "FINISH":
-            task_id = TaskId(fields[1])
-            ordinal = int(task_id.value.removeprefix("task_"))
-            attempt = int(fields[2]) if len(fields) == 6 else 0
-            code_index = 3 if len(fields) == 6 else 2
-            code = int(fields[code_index])
-            if (
-                ordinal >= record.task_space.task_count
+                not 0 <= ordinal < total
+                or TaskId.from_ordinal(ordinal) != task_id
                 or attempt < 0
-                or not 0 <= code <= 255
+                or (code is not None and not 0 <= code <= 255)
             ):
-                raise ValueError("Compact Task FINISH event is invalid")
-            finish_event = (
-                attempt,
-                code,
-                int(fields[code_index + 1]),
-                fields[code_index + 2],
-            )
-            previous_finish = finished.get(task_id)
-            if (
-                previous_finish is not None
-                and finish_event[0] == previous_finish[0]
-                and finish_event != previous_finish
-            ):
-                raise ValueError("Compact Task FINISH events conflict")
-            if previous_finish is None or finish_event[0] > previous_finish[0]:
-                finished[task_id] = finish_event
-            continue
-        if len(fields) == 2:
-            task_id = TaskId(fields[0])
-            ordinal = int(task_id.value.removeprefix("task_"))
-            code = int(fields[1])
-            if ordinal >= record.task_space.task_count or not 0 <= code <= 255:
-                raise ValueError("Compact legacy Task event is invalid")
-            previous_finish = finished.get(task_id)
-            if previous_finish is not None and previous_finish[1] != code:
-                raise ValueError("Compact legacy Task outcome conflicts")
-            if previous_finish is None:
-                finished[task_id] = (0, code, 0, "unknown")
-            continue
-        raise ValueError("Compact bundled Task journal is malformed")
-    return started, finished
+                raise ValueError(f"Compact Task {kind} event is invalid")
+            yield Fact(ordinal, kind, attempt, code, stamp, node)
 
 
 def _with_builder(record: RunRecord, native_id: str) -> RunRecord:
@@ -2769,16 +2720,28 @@ def _progress_estimate(
     started_at: tuple[int, ...],
     finished_at: tuple[int, ...],
 ) -> tuple[float, float] | None:
-    if total < 1 or len(finished_at) >= total or not started_at:
+    return _estimate_from_sample(
+        total,
+        Sample(
+            len(finished_at),
+            min(started_at, default=None),
+            max(finished_at, default=None),
+        ),
+    )
+
+
+def _estimate_from_sample(total: int, sample: Sample) -> tuple[float, float] | None:
+    completed, first, last = sample
+    if total < 1 or completed >= total or first is None or last is None:
         return None
     required = max(_MIN_ETA_SAMPLE_COUNT, ceil(total * _MIN_ETA_SAMPLE_FRACTION))
-    if len(finished_at) < required:
+    if completed < required:
         return None
-    elapsed = max(finished_at) - min(started_at)
+    elapsed = last - first
     if elapsed < _MIN_ETA_WINDOW_SECONDS:
         return None
-    throughput = len(finished_at) / elapsed
-    return throughput, (total - len(finished_at)) / throughput
+    throughput = completed / elapsed
+    return throughput, (total - completed) / throughput
 
 
 def _progress_state(
