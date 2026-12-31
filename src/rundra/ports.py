@@ -157,6 +157,13 @@ class SchedulerSubmissionOutcome(StrEnum):
     REJECTED = "rejected"
     UNCERTAIN = "uncertain"
 
+    @classmethod
+    def from_failure_exit(cls, exit_code: int) -> SchedulerSubmissionOutcome:
+        """A lost SSH reply or terminated client does not prove rejection."""
+        if exit_code < 0 or exit_code >= 128:
+            return cls.UNCERTAIN
+        return cls.REJECTED
+
 
 class SchedulerSubmissionFailure(RuntimeError):
     """Safe scheduler-submission failure exposed across adapter boundaries."""

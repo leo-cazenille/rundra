@@ -472,7 +472,7 @@ class SlurmScheduler:
             raise SlurmSubmissionError(
                 f"sbatch failed with exit code {result.exit_code}; "
                 "scheduler diagnostic redacted",
-                outcome=SchedulerSubmissionOutcome.REJECTED,
+                outcome=SchedulerSubmissionOutcome.from_failure_exit(result.exit_code),
                 exit_code=result.exit_code,
             )
         output = result.stdout.strip()
@@ -946,7 +946,7 @@ class SlurmScheduler:
             raise SlurmSubmissionError(
                 "Bundle manifest persistence or sbatch submission failed with "
                 f"exit code {result.exit_code}; scheduler diagnostic redacted",
-                outcome=SchedulerSubmissionOutcome.REJECTED,
+                outcome=SchedulerSubmissionOutcome.from_failure_exit(result.exit_code),
                 phase="scheduler_submit",
                 exit_code=result.exit_code,
             )
@@ -1010,7 +1010,7 @@ class SlurmScheduler:
             raise SlurmSubmissionError(
                 "Array manifest persistence or sbatch submission failed with "
                 f"exit code {result.exit_code}; scheduler diagnostic redacted",
-                outcome=SchedulerSubmissionOutcome.REJECTED,
+                outcome=SchedulerSubmissionOutcome.from_failure_exit(result.exit_code),
                 phase="scheduler_submit",
                 exit_code=result.exit_code,
             )

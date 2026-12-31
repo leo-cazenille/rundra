@@ -406,7 +406,9 @@ class HTCondorScheduler:
             if error_type is HTCondorSubmissionError:
                 raise HTCondorSubmissionError(
                     message,
-                    outcome=SchedulerSubmissionOutcome.REJECTED,
+                    outcome=SchedulerSubmissionOutcome.from_failure_exit(
+                        result.exit_code
+                    ),
                     exit_code=result.exit_code,
                 )
             raise error_type(message)

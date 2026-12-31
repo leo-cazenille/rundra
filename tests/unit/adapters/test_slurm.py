@@ -1403,6 +1403,8 @@ def test_slurm_submission_creates_and_uses_configured_log_directory() -> None:
     ("exit_code", "stdout", "stderr", "message", "outcome"),
     [
         (1, "", "invalid account", "exit code 1", SchedulerSubmissionOutcome.REJECTED),
+        (255, "", "", "exit code 255", SchedulerSubmissionOutcome.UNCERTAIN),
+        (-9, "", "", "exit code -9", SchedulerSubmissionOutcome.UNCERTAIN),
         (
             0,
             "Submitted batch job 123",
