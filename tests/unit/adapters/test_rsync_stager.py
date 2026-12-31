@@ -161,6 +161,8 @@ def test_rsync_stager_uploads_live_tree_exact_config_and_seals_snapshot(
         "--exclude",
         ".rundra",
         "--exclude",
+        ".rundra-data",
+        "--exclude",
         ".agents",
         "--exclude",
         "results",

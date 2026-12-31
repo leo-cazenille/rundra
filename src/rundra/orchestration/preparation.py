@@ -649,6 +649,40 @@ def resolve_remote_unpinned_prebuilt(
     )
 
 
+def _strict_image_verification() -> bool:
+    return os.environ.get("RUNDRA_VERIFY_IMAGES") == "always"
+
+
+def _receipt_shell() -> str:
+    """The local and GNU stat implementations share a v2 identity format."""
+    return (
+        "strict_image_check="
+        + ("true" if _strict_image_verification() else "false")
+        + r"""
+image_identity() {
+  LC_ALL=C stat -c '%d:%i:%s:%.9Z' -- "$image"
+}
+read_image_receipt() {
+  [ "$strict_image_check" = false ] || return 1
+  [ -f "$image" ] && [ ! -L "$image" ] && [ ! -w "$image" ] || return 1
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ ! -w "$receipt" ] || return 1
+  IFS="$(printf '\t')" read -r version receipt_digest identity extra < "$receipt" || return 1
+  [ "$version" = 2 ] && [ -n "$receipt_digest" ] && [ -z "$extra" ] || return 1
+  current=$(image_identity) || return 1
+  case "$current" in *.?????????) ;; *) return 1 ;; esac
+  [ "$current" = "$identity" ]
+}
+write_image_receipt() {
+  identity=$(image_identity) || return 1
+  receipt_tmp=$(mktemp "$receipt.XXXXXX") || return 1
+  printf '2\t%s\t%s\n' "$1" "$identity" > "$receipt_tmp"
+  chmod a-w -- "$receipt_tmp"
+  mv -f -- "$receipt_tmp" "$receipt"
+}
+"""
+    )
+
+
 def _remote_image_digest_command(
     image: PurePath, *, cache_entry: bool = True
 ) -> Command:
@@ -667,19 +701,16 @@ def _remote_image_digest_command(
         (
             "sh",
             "-c",
-            """\
+            _receipt_shell()
+            + r"""
 image=$1
 receipt=$image.receipt
 test -f "$image" && test ! -L "$image" || exit 1
-if test ! -w "$image" && test -f "$receipt" && test ! -L "$receipt"; then
-  IFS="$(printf '\\t')" read -r version digest size extra < "$receipt" || :
-  actual_size=$(wc -c < "$image" | tr -d ' ')
-  if test "$version" = 1 && test -n "$digest" && test "$size" = "$actual_size" && test -z "${extra:-}"; then
-    printf '%s  %s\n' "$digest" "$image"
-    exit 0
-  fi
+if read_image_receipt; then
+  printf '%s  %s\n' "$receipt_digest" "$image"
+else
+  sha256sum -- "$image"
 fi
-sha256sum -- "$image"
 """,
             "rundra-image-digest",
             str(image),
@@ -880,20 +911,10 @@ def build_remote_preparation_command(
         "image_action=reuse_image_cache",
         "build_action=not_requested",
         'mkdir -p -- "$cache/images" "$cache/builds" "$cache/indexes" "$cache/locks"',
-        "image_receipt_valid() {",
-        '  [ -f "$image" ] && [ ! -L "$image" ] && [ ! -w "$image" ] && [ -f "$image_receipt" ] && [ ! -L "$image_receipt" ] || return 1',
-        '  IFS="$(printf \'\\t\')" read -r receipt_version receipt_digest receipt_size receipt_extra < "$image_receipt" || return 1',
-        "  actual_size=$(wc -c < \"$image\" | tr -d ' ')",
-        '  [ "$receipt_version" = 1 ] && [ "$receipt_digest" = "$expected_image_digest" ] && [ "$receipt_size" = "$actual_size" ] && [ -z "${receipt_extra:-}" ]',
-        "}",
-        "publish_image_receipt() {",
-        '  chmod a-w -- "$image"',
-        '  receipt_tmp=$(mktemp "$cache/images/.receipt.XXXXXX")',
-        "  actual_size=$(wc -c < \"$image\" | tr -d ' ')",
-        '  printf \'1\\t%s\\t%s\\n\' "$expected_image_digest" "$actual_size" > "$receipt_tmp"',
-        '  chmod a-w -- "$receipt_tmp"',
-        '  mv -f -- "$receipt_tmp" "$image_receipt"',
-        "}",
+        _receipt_shell(),
+        "receipt=$image_receipt",
+        'image_receipt_valid() { read_image_receipt && [ "$receipt_digest" = "$expected_image_digest" ]; }',
+        'publish_image_receipt() { write_image_receipt "$expected_image_digest"; }',
         "attempt=0",
         'while ! mkdir -- "$image_lock" 2>/dev/null; do',
         "  attempt=$((attempt + 1))",
@@ -1218,20 +1239,14 @@ def _build_remote_definition_command(
         "build_action=not_requested",
         f'if [ -f "$index" ] && [ -f "$image" ] && [ {"false" if spec.plan.rebuild_image else "true"} = true ]; then',
         '  digest=$(cat -- "$index")',
-        "  receipt_valid=false",
-        "  actual_size=$(wc -c < \"$image\" | tr -d ' ')",
-        '  if [ ! -L "$image" ] && [ ! -w "$image" ] && [ -f "$image_receipt" ] && [ ! -L "$image_receipt" ]; then',
-        '    IFS="$(printf \'\\t\')" read -r receipt_version receipt_digest receipt_size receipt_extra < "$image_receipt" || :',
-        '    if [ "$receipt_version" = 1 ] && [ "$receipt_digest" = "$digest" ] && [ "$receipt_size" = "$actual_size" ] && [ -z "${receipt_extra:-}" ]; then receipt_valid=true; fi',
-        "  fi",
-        '  if [ "$receipt_valid" != true ]; then',
+        _receipt_shell(),
+        "  receipt=$image_receipt",
+        '  [ ! -L "$image" ] || exit 65',
+        '  if ! read_image_receipt || [ "$receipt_digest" != "$digest" ]; then',
         "    actual=$(sha256sum -- \"$image\" | cut -d' ' -f1)",
         "    [ \"$actual\" = \"$digest\" ] || { printf '%s\\n' 'definition image cache mismatch' >&2; exit 65; }",
         '    chmod a-w -- "$image"',
-        '    receipt_tmp=$(mktemp "$index_root/.receipt.XXXXXX")',
-        '    printf \'1\\t%s\\t%s\\n\' "$digest" "$actual_size" > "$receipt_tmp"',
-        '    chmod a-w -- "$receipt_tmp"',
-        '    mv -f -- "$receipt_tmp" "$image_receipt"',
+        '    write_image_receipt "$digest"',
         "  fi",
         "else",
     ]
@@ -1258,13 +1273,13 @@ def _build_remote_definition_command(
                 '  if [ ! -f "$content" ]; then chmod a-w -- "$built"; mv -- "$built" "$content"; else rm -f -- "$built"; fi',
                 '  image_tmp="$work/stable.sif"',
                 '  cp -- "$content" "$image_tmp"',
+                "  copied=$(sha256sum -- \"$image_tmp\" | cut -d' ' -f1)",
+                '  [ "$copied" = "$digest" ] || exit 65',
                 '  chmod a-w -- "$image_tmp"',
                 '  mv -f -- "$image_tmp" "$image"',
-                "  actual_size=$(wc -c < \"$image\" | tr -d ' ')",
-                '  receipt_tmp="$work/receipt"',
-                '  printf \'1\\t%s\\t%s\\n\' "$digest" "$actual_size" > "$receipt_tmp"',
-                '  chmod a-w -- "$receipt_tmp"',
-                '  mv -f -- "$receipt_tmp" "$image_receipt"',
+                _receipt_shell(),
+                "  receipt=$image_receipt",
+                '  write_image_receipt "$digest"',
                 '  index_tmp="$work/index"',
                 '  printf \'%s\\n\' "$digest" > "$index_tmp"',
                 '  chmod a-w -- "$index_tmp"',
@@ -1731,7 +1746,7 @@ def _resolve_image(
             cached = images / f"{measured}.sif"
             with _lock(cache_root / "locks" / f"image-{measured}.lock"):
                 if not cached.exists():
-                    _publish_file(candidate, cached)
+                    _publish_file(candidate, cached, measured)
                 elif cached.is_symlink() or _file_digest(cached) != measured:
                     raise PreparationError(
                         "Image cache digest mismatch: "
@@ -1766,8 +1781,10 @@ def _resolve_image(
             if candidate != cached:
                 with _lock(cache_root / "locks" / f"image-{recipe.sha256}.lock"):
                     if not cached.exists():
-                        _publish_file(candidate, cached)
-                        _publish_image_receipt(cached, recipe.sha256)
+                        _publish_file(candidate, cached, recipe.sha256)
+                    elif cached.is_symlink() or _file_digest(cached) != recipe.sha256:
+                        raise PreparationError(f"Image cache digest mismatch: {cached}")
+                    _publish_image_receipt(cached, recipe.sha256)
             return ResolvedImage(
                 cached,
                 recipe.sha256,
@@ -1810,7 +1827,7 @@ def _resolve_image(
                 raise PreparationError(
                     f"Pulled image digest mismatch: expected {recipe.sha256}, got {actual}"
                 )
-            _publish_file(pulled, cached)
+            _publish_file(pulled, cached, recipe.sha256)
             _publish_image_receipt(cached, recipe.sha256)
     return ResolvedImage(cached, recipe.sha256, recipe.uri, "pull_image")
 
@@ -1917,8 +1934,12 @@ def _resolve_definition_image(
             digest = _file_digest(built)
             cached = images / f"{digest}.sif"
             if not cached.exists():
-                _publish_file(built, cached)
-                _publish_image_receipt(cached, digest)
+                _publish_file(built, cached, digest)
+            elif cached.is_symlink() or _file_digest(cached) != digest:
+                raise PreparationError(
+                    f"Definition image cache digest mismatch: {cached}"
+                )
+            _publish_image_receipt(cached, digest)
             temporary_index = indexes / f".{key}.{os.getpid()}.tmp"
             temporary_index.write_text(
                 json.dumps(
@@ -2202,21 +2223,24 @@ def _image_receipt_path(image: Path) -> Path:
     return image.with_name(f"{image.name}.receipt")
 
 
+def _image_identity(image: Path) -> str:
+    info = image.stat()
+    seconds, nanos = divmod(info.st_ctime_ns, 1_000_000_000)
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{seconds}.{nanos:09d}"
+
+
 def _trusted_image_receipt(image: Path, expected_digest: str) -> bool:
-    receipt = _image_receipt_path(image)
-    if (
-        image.is_symlink()
-        or not image.is_file()
-        or image.stat().st_mode & 0o222
-        or receipt.is_symlink()
-    ):
+    if _strict_image_verification():
         return False
+    receipt = _image_receipt_path(image)
     try:
-        version, digest, size = receipt.read_text(encoding="ascii").strip().split("\t")
-        return (
-            version == "1"
-            and digest == expected_digest
-            and int(size) == image.stat().st_size
+        if any(
+            path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o222
+            for path in (image, receipt)
+        ):
+            return False
+        return receipt.read_text(encoding="ascii") == (
+            f"2\t{expected_digest}\t{_image_identity(image)}\n"
         )
     except (OSError, UnicodeError, ValueError):
         return False
@@ -2230,14 +2254,16 @@ def _measure_and_receipt_image(image: Path, expected_digest: str) -> bool:
 
 
 def _publish_image_receipt(image: Path, digest: str) -> None:
-    image.chmod(stat.S_IMODE(image.stat().st_mode) & ~0o222)
+    if image.is_symlink() or not image.is_file():
+        raise PreparationError(f"Invalid cached image: {image}")
+    if image.stat().st_mode & 0o222:
+        image.chmod(stat.S_IMODE(image.stat().st_mode) & ~0o222)
     receipt = _image_receipt_path(image)
-    receipt.parent.mkdir(parents=True, exist_ok=True)
-    temporary = receipt.parent / f".{receipt.name}.tmp-{os.getpid()}"
-    temporary.write_text(
-        f"1\t{digest}\t{image.stat().st_size}\n",
-        encoding="ascii",
-    )
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="ascii", dir=receipt.parent, delete=False
+    ) as stream:
+        stream.write(f"2\t{digest}\t{_image_identity(image)}\n")
+        temporary = Path(stream.name)
     temporary.chmod(0o444)
     os.replace(temporary, receipt)
 
@@ -2258,12 +2284,21 @@ def _publish_directory(source: Path, destination: Path) -> None:
     os.replace(temporary, destination)
 
 
-def _publish_file(source: Path, destination: Path) -> None:
+def _publish_file(source: Path, destination: Path, expected_digest: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.parent / f".{destination.name}.tmp-{os.getpid()}"
-    shutil.copy2(source, temporary)
-    os.chmod(temporary, stat.S_IMODE(temporary.stat().st_mode) & ~0o222)
-    os.replace(temporary, destination)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copy2(source, temporary)
+        temporary.chmod(stat.S_IMODE(temporary.stat().st_mode) & ~0o222)
+        observed = _file_digest(temporary)
+        if observed != expected_digest:
+            raise PreparationError(
+                f"Image changed during copy: expected sha256:{expected_digest}, observed sha256:{observed}"
+            )
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _seal(root: Path) -> None:

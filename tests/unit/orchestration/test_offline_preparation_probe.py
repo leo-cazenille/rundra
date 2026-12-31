@@ -14,6 +14,7 @@ from rundra.domain.preparation import (
     PreparationSourceGit,
 )
 from rundra.orchestration.preparation import (
+    _publish_image_receipt,
     _remote_image_digest_command,
     probe_remote_offline_preparation,
     remote_builder_version,
@@ -118,9 +119,7 @@ def test_remote_image_digest_command_uses_tab_delimited_receipt(
     image.write_bytes(b"immutable image")
     image.chmod(0o444)
     digest = "b" * 64
-    receipt = tmp_path / "image.sif.receipt"
-    receipt.write_text(f"1\t{digest}\t{image.stat().st_size}\n", encoding="ascii")
-    receipt.chmod(0o444)
+    _publish_image_receipt(image, digest)
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_sha256sum = fake_bin / "sha256sum"

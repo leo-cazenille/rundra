@@ -32,6 +32,8 @@ from rundra.domain.storage import SlurmScratchPolicy
 from rundra.orchestration.preparation import (
     PreparationError,
     PreparedSource,
+    _publish_image_receipt,
+    _trusted_image_receipt,
     build_remote_preparation_command,
     create_remote_preparation_spec,
     prepare_local,
@@ -796,6 +798,24 @@ destination.write_bytes(b"pulled-immutable-sif")
     assert (target_cache / "images" / f"{recipe.image.sha256}.sif.receipt").is_file()
 
 
+def test_image_receipt_invalidated_by_replacement_and_strict_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image = tmp_path / "image.sif"
+    image.write_bytes(b"first")
+    digest = hashlib.sha256(b"first").hexdigest()
+    _publish_image_receipt(image, digest)
+    assert _trusted_image_receipt(image, digest)
+    with monkeypatch.context() as environment:
+        environment.setenv("RUNDRA_VERIFY_IMAGES", "always")
+        assert not _trusted_image_receipt(image, digest)
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.chmod(0o444)
+    replacement.replace(image)
+    assert not _trusted_image_receipt(image, digest)
+
+
 def test_remote_preparation_reuses_receipt_without_hashing_image(
     tmp_path: Path,
 ) -> None:
@@ -816,12 +836,7 @@ def test_remote_preparation_reuses_receipt_without_hashing_image(
     cached = images / f"{recipe.image.sha256}.sif"
     cached.write_bytes(recipe_image.read_bytes())
     cached.chmod(0o444)
-    receipt = images / f"{recipe.image.sha256}.sif.receipt"
-    receipt.write_text(
-        f"1\t{recipe.image.sha256}\t{cached.stat().st_size}\n",
-        encoding="ascii",
-    )
-    receipt.chmod(0o444)
+    _publish_image_receipt(cached, recipe.image.sha256)
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake_sha256sum = fake_bin / "sha256sum"

@@ -58,6 +58,7 @@ from rundra.ports import (
     SchedulerUnit,
 )
 from rundra.results import OperationError, OperationResult
+from rundra.sync import SyncExclusionError, source_excludes
 from rundra.scheduler_registry import scheduler_for_target
 
 _TERMINAL = frozenset(
@@ -457,6 +458,14 @@ def doctor_operation(
                 if use_local:
                     try:
                         experiment = load_experiment(experiment_source)
+                        experiment = replace(
+                            experiment,
+                            sync_excludes=source_excludes(
+                                experiment.sync_excludes,
+                                source_root or experiment_source.parent,
+                                run_store,
+                            ),
+                        )
                         local_cache = (
                             Path(preparation_storage.cache_root)
                             if preparation_storage.cache_root is not None
@@ -491,6 +500,10 @@ def doctor_operation(
                                     probe.image_message,
                                 ),
                             )
+                        )
+                    except SyncExclusionError as error:
+                        checks.append(
+                            DoctorCheck("offline_preparation_cache", "fail", str(error))
                         )
                     except ConfigError as error:
                         checks.append(

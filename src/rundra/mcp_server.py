@@ -310,6 +310,8 @@ def build_server(
             sweep=inputs.sweep,
             execution_strategy=execution_strategy,
             retrieval_policy=retrieval,
+            source_root=inputs.source_root,
+            data_dir=settings.data_dir,
         )
         if not planned.ok:
             return planned, None

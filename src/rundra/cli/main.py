@@ -168,6 +168,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--campaign")
     _add_placement_arguments(plan)
     plan.add_argument("--source-root", type=Path)
+    plan.add_argument(
+        "--data-dir", type=Path, help="exclude this Run store from the source preview"
+    )
     plan.add_argument("--fetch-mode", choices=("auto", "copy", "reference", "archive"))
     _add_worker_scale_arguments(plan)
     plan.add_argument(
@@ -1000,6 +1003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 project_file=arguments.project_file,
                 targets_file=arguments.targets_file,
                 source_root=arguments.source_root,
+                data_dir=arguments.data_dir,
                 prepare_location=arguments.prepare_location,
                 rebuild=arguments.rebuild,
                 rebuild_image=arguments.rebuild_image,
@@ -1049,6 +1053,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     workers=plan_inputs.workers,
                     task_slots_per_worker=plan_inputs.task_slots_per_worker,
                     source_root=plan_inputs.source_root,
+                    data_dir=arguments.data_dir
+                    or plan_inputs.resolution.values.data_dir,
                 )
     elif arguments.command == "targets":
         result = targets_operation(arguments.targets_file)

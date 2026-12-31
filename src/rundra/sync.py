@@ -19,6 +19,7 @@ DEFAULT_SYNC_EXCLUDES = (
     ".tox",
     ".nox",
     ".rundra",
+    ".rundra-data",
     ".agents",
     "results",
     "outputs",
@@ -69,6 +70,31 @@ class SourceSnapshotPreview:
     def exact(self) -> bool:
         """Whether every included entry had an ordinary measurable representation."""
         return self.unreadable_entries == 0 and self.symlink_entries == 0
+
+
+def source_excludes(
+    patterns: tuple[str, ...], source: Path, data_dir: Path | None
+) -> tuple[str, ...]:
+    """Exclude the actual Run store from previews, working copies and snapshots."""
+    if data_dir is None:
+        return patterns
+    root = source.expanduser().resolve()
+    store = data_dir.expanduser().resolve()
+    if not store.is_relative_to(root):
+        return patterns
+    relative = store.relative_to(root)
+    if not relative.parts:
+        raise SyncExclusionError(
+            "Run store and source root coincide; use a separate --data-dir"
+        )
+    name = relative.as_posix()
+    if name in patterns or name in DEFAULT_SYNC_EXCLUDES:
+        return patterns
+    if any(char in name for char in "*?[\\\n\r"):
+        raise SyncExclusionError(
+            "In-tree Run store contains pattern characters; choose a different --data-dir"
+        )
+    return (*patterns, name)
 
 
 def validated_sync_excludes(patterns: Iterable[str]) -> tuple[str, ...]:

@@ -522,6 +522,7 @@ def campaign_plan_operation(
             workers=inputs.workers,
             task_slots_per_worker=inputs.task_slots_per_worker,
             source_root=inputs.source_root,
+            data_dir=inputs.data_dir,
         )
         if not planned.ok:
             assert planned.error is not None

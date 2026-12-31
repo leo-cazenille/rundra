@@ -174,6 +174,7 @@ from rundra.sync import (
     SourceSnapshotPreview,
     SourceSnapshotPreviewError,
     SyncExclusionError,
+    source_excludes,
     preview_source_snapshot,
 )
 
@@ -1044,6 +1045,7 @@ def plan_operation(
     workers: int | None = None,
     task_slots_per_worker: int | None = None,
     source_root: Path | None = None,
+    data_dir: Path | None = None,
 ) -> OperationResult[PlanValue]:
     try:
         experiment = load_experiment(experiment_source)
@@ -1128,7 +1130,9 @@ def plan_operation(
             )
             source_snapshot = preview_source_snapshot(
                 effective_source_root,
-                experiment.sync_excludes,
+                source_excludes(
+                    experiment.sync_excludes, effective_source_root, data_dir
+                ),
                 workspace_root=workspace_root,
             )
         return OperationResult.success(
@@ -1879,6 +1883,13 @@ def run_operation(
             f"experiment={experiment_source} config={config_source}",
         )
         experiment = load_experiment(experiment_source)
+        if isinstance(store, JsonRunStore):
+            experiment = replace(
+                experiment,
+                sync_excludes=source_excludes(
+                    experiment.sync_excludes, source_root, store.data_dir
+                ),
+            )
         expansion = sweep or load_sweep_config(config_source)
         config = expansion.configs[0].config
         task_total = _execution_seed_count(seed=seed, seeds=seeds) * len(
@@ -2169,6 +2180,10 @@ def run_operation(
             task_total=task_total,
         )
         return OperationResult.success("run", RunValue(record, launch))
+    except SyncExclusionError as error:
+        return OperationResult.failure(
+            "run", OperationError("INVALID_SOURCE_EXCLUSION", str(error))
+        )
     except ConfigError as error:
         return OperationResult.failure("run", _config_error(error))
     except PlanningError as error:
@@ -2223,6 +2238,13 @@ def submit_operation(
             f"experiment={experiment_source} config={config_source}",
         )
         experiment = load_experiment(experiment_source)
+        if isinstance(store, JsonRunStore):
+            experiment = replace(
+                experiment,
+                sync_excludes=source_excludes(
+                    experiment.sync_excludes, source_root, store.data_dir
+                ),
+            )
         expansion = sweep or load_sweep_config(config_source)
         config = expansion.configs[0].config
         task_total = _execution_seed_count(seed=seed, seeds=seeds) * len(
@@ -2478,6 +2500,10 @@ def submit_operation(
             result.record.run.id,
         )
         return OperationResult.success("submit", RunValue(result.record, launch))
+    except SyncExclusionError as error:
+        return OperationResult.failure(
+            "submit", OperationError("INVALID_SOURCE_EXCLUSION", str(error))
+        )
     except ConfigError as error:
         return OperationResult.failure("submit", _config_error(error))
     except PlanningError as error:

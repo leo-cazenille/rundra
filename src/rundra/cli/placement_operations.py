@@ -827,6 +827,7 @@ def _plan_child(
         workers=inputs.workers,
         task_slots_per_worker=inputs.task_slots_per_worker,
         source_root=inputs.source_root,
+        data_dir=inputs.data_dir,
     )
 
 
