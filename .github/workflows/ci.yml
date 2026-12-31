@@ -31,6 +31,10 @@ jobs:
         run: uv sync --locked
       - name: Run tests, lint, formatting, and type checks
         run: tools/check.sh
+      - name: Exercise bounded compact planning and journal traffic
+        run: |
+          uv run python tools/benchmark_scale.py --tasks 1000 10000
+          uv run python tools/benchmark_scale.py --planning-only --tasks 100000 1000000 100000000
 
   package:
     name: package
