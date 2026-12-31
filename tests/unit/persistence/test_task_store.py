@@ -190,6 +190,13 @@ def test_result_shard_ingestion_is_complete_atomic_and_idempotent(
     assert store.ingest_result_shards(_RUN_ID, shards) == 3
     assert store.ingest_result_shards(_RUN_ID, shards) == 3
     assert store.counts(_RUN_ID).retrieval[RetrievalState.SUCCEEDED] == 3
+    with pytest.raises(RunStoreError, match="cover 2 of 3"):
+        store.ingest_result_shards(_RUN_ID, shards[:1])
+    with pytest.raises(RunStoreError, match="cover 0 of 1"):
+        store.ingest_result_shards(_RUN_ID, (), selected=(TaskId.from_ordinal(2),))
+    with pytest.raises(RunStoreError, match="duplicate coverage"):
+        store.ingest_result_shards(_RUN_ID, (*shards, shards[0]))
+    assert store.counts(_RUN_ID).retrieval[RetrievalState.SUCCEEDED] == 3
 
     with pytest.raises(RunStoreError, match="duplicate coverage"):
         store.ingest_result_shards(

@@ -651,6 +651,12 @@ class SqliteTaskStore:
                     "ordinal INTEGER PRIMARY KEY, "
                     "shard_name TEXT NOT NULL, exit_code INTEGER NOT NULL)"
                 )
+                # Persistent history detects conflicts, but is not evidence that
+                # a shard was present in this particular retrieval.
+                connection.execute(
+                    "CREATE TEMP TABLE incoming_ordinal (ordinal INTEGER PRIMARY KEY)"
+                )
+                covered = 0
                 for shard_name, task_exit_codes in shards:
                     if (
                         type(shard_name) is not str
@@ -670,6 +676,15 @@ class SqliteTaskStore:
                             and ordinal not in requested_ordinals
                         ):
                             continue
+                        inserted = connection.execute(
+                            "INSERT OR IGNORE INTO incoming_ordinal VALUES (?)",
+                            (ordinal,),
+                        )
+                        if not inserted.rowcount:
+                            raise RunStoreError(
+                                f"Result shard Task {task_id} has duplicate coverage"
+                            )
+                        covered += 1
                         row = connection.execute(
                             "SELECT execution_state, retrieval_state, exit_code "
                             "FROM task_state WHERE ordinal = ?",
@@ -714,31 +729,11 @@ class SqliteTaskStore:
                             "WHERE ordinal = ?",
                             (RetrievalState.SUCCEEDED.value, ordinal),
                         )
-                if requested_ordinals is None:
-                    covered = cast(
-                        int,
-                        connection.execute(
-                            "SELECT COUNT(*) FROM result_shard"
-                        ).fetchone()[0],
-                    )
-                    expected = task_space.task_count
-                else:
-                    connection.execute(
-                        "CREATE TEMP TABLE requested_ordinal ("
-                        "ordinal INTEGER PRIMARY KEY)"
-                    )
-                    connection.executemany(
-                        "INSERT INTO requested_ordinal VALUES (?)",
-                        ((ordinal,) for ordinal in requested_ordinals),
-                    )
-                    covered = cast(
-                        int,
-                        connection.execute(
-                            "SELECT COUNT(*) FROM result_shard "
-                            "INNER JOIN requested_ordinal USING (ordinal)"
-                        ).fetchone()[0],
-                    )
-                    expected = len(requested_ordinals)
+                expected = (
+                    task_space.task_count
+                    if requested_ordinals is None
+                    else len(requested_ordinals)
+                )
                 if covered != expected:
                     raise RunStoreError(
                         f"Result shards cover {covered} of {expected} requested Tasks"

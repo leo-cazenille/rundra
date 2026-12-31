@@ -16,7 +16,7 @@ from rundra.cli.campaign_usage import archive_usage
 from rundra.cli.operations import _load_record, run_hardware_page
 from rundra.cli.retained_inputs import RetainedInputError, RetainedInputs
 from rundra.cli.retry_operations import LINEAGE_DIRECTORY
-from rundra.domain.campaigns import CampaignId
+from rundra.domain.campaigns import CampaignId, CampaignSubmissionState
 from rundra.domain.models import Artifact, ArtifactKind
 from rundra.domain.parameters import ParameterSet
 from rundra.domain.records import RunRecord
@@ -90,11 +90,23 @@ def export_operation(
     temporary_path: Path | None = None
     try:
         store = JsonRunStore(data_dir)
-        campaign_summary = None
+        campaign_summary: dict[str, object] | None = None
+        optional_records: set[str] = set()
+        missing_records: list[str] = []
         selectors: tuple[str, ...] = (selector,)
         if selector.startswith("campaign_"):
             campaign = JsonCampaignStore(data_dir).load(CampaignId(selector))
             selectors = tuple(str(item.run_id) for item in campaign.launches)
+            optional_records = {
+                str(item.run_id)
+                for item in campaign.launches
+                if item.submission_state
+                in {
+                    CampaignSubmissionState.PENDING,
+                    CampaignSubmissionState.NOT_ATTEMPTED,
+                    CampaignSubmissionState.FAILED,
+                }
+            }
             campaign_summary = {
                 "campaign_id": str(campaign.id),
                 "name": campaign.name,
@@ -113,9 +125,14 @@ def export_operation(
         for run_id in selectors:
             record, error = _load_record(run_id, store)
             if error is not None:
+                if error.code == "RUN_NOT_FOUND" and run_id in optional_records:
+                    missing_records.append(run_id)
+                    continue
                 return OperationResult.failure("export", error)
             assert record is not None
             records.append(record)
+        if campaign_summary is not None and missing_records:
+            campaign_summary["missing_run_records"] = missing_records
         target = resolve_write_destination(destination)
         if target.exists() or target.is_symlink():
             raise FileExistsError("Export destination already exists")
@@ -139,7 +156,7 @@ def export_operation(
                         "format_version": 1,
                         "kind": "rundra_export",
                         "selector": selector,
-                        "run_ids": list(selectors),
+                        "run_ids": [str(item.run.id) for item in records],
                         "campaign": campaign_summary,
                         "results_included": include_results,
                         "files": dict(bundle.files),

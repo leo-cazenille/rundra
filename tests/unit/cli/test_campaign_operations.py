@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from rundra.cli.campaign_operations import (
     campaign_status_operation,
     campaign_submit_operation,
 )
+from rundra.cli.export_operations import export_operation
 from rundra.cli.main import main
 from rundra.domain.campaigns import (
     CampaignFailurePolicy,
@@ -210,6 +212,52 @@ launches:
         result.value.launches[0].destination
         == (tmp_path / "collected/cluster").resolve()
     )
+
+
+def test_export_includes_stopped_campaign_without_run_records(tmp_path: Path) -> None:
+    source = _write_inputs(
+        tmp_path,
+        campaigns="""\
+  interrupted:
+    on_submit_failure: stop
+    launches:
+      - {name: first, seed: 1}
+      - {name: second, seed: 2}
+""",
+    )
+    records = tmp_path / "records"
+    planned = campaign_plan_operation(
+        source,
+        campaign_name="interrupted",
+        targets_file=tmp_path / "targets.yaml",
+        data_dir=records,
+    )
+    assert planned.value is not None
+    campaign_id = CampaignId("campaign_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    submitted = campaign_submit_operation(
+        planned.value,
+        submitter=lambda *_: OperationResult.failure(
+            "submit", OperationError("PREPARATION_FAILED", "failed")
+        ),
+        campaign_id_factory=lambda: campaign_id,
+        framework_version="test",
+    )
+    assert not submitted.ok
+    target = tmp_path / "evidence.tar.gz"
+    exported = export_operation(
+        str(campaign_id), records, target, include_results=False
+    )
+    assert exported.ok, exported.error
+    with tarfile.open(target) as archive:
+        manifest = archive.extractfile("manifest.json")
+        assert manifest is not None
+        document = json.load(manifest)
+    assert document["run_ids"] == []
+    assert len(document["campaign"]["missing_run_records"]) == 2
+    assert [row["submission_state"] for row in document["campaign"]["launches"]] == [
+        "FAILED",
+        "NOT_ATTEMPTED",
+    ]
 
 
 def test_campaign_submit_reserves_ids_and_cancels_prior_children(
