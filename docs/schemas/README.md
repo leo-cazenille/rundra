@@ -24,7 +24,7 @@ operation-specific versions.
 
 | Operation or document | Checked example | Primary payload |
 |---|---|---|
-| CLI surface | [`cli-surface-v27.json`](cli-surface-v27.json) | current program, commands, positionals, options |
+| CLI surface | [`cli-surface-v35.json`](cli-surface-v35.json) | current program, commands, positionals, options |
 | MCP launcher surface | [`rundr-mcp-surface-v1.json`](rundr-mcp-surface-v1.json) | stdio and authenticated Streamable HTTP options |
 | `validate` | [`validate-success-v1.json`](validate-success-v1.json) | `experiment` |
 | `plan` | [`plan-success-v1.json`](plan-success-v1.json) | `plan`, plus launch resolution |
@@ -64,6 +64,10 @@ bytes, effective exclusions, largest top-level contributors, and whether the
 estimate is exact. Acquired Git preparation sources report `null` because a
 pure plan does not fetch them. The nested `plan.version` continues to describe
 the execution-plan representation independently.
+
+The [v35 CLI surface](cli-surface-v35.json) adds `plan --data-dir` so the
+source preview excludes the same in-tree Run store as execution. This does
+not create the store or change the plan v10 JSON structure.
 
 The [v30 CLI surface](cli-surface-v30.json) adds `retry` and `export`.
 
