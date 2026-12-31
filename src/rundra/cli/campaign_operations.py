@@ -63,7 +63,7 @@ from rundra.domain.scaling import SeedRange
 from rundra.domain.states import ExecutionState
 from rundra.orchestration.service import _DEFAULT_QUERY_FAILURE_LIMIT
 from rundra.persistence.campaign_store import JsonCampaignStore
-from rundra.persistence.errors import RunStoreError
+from rundra.persistence.errors import RunNotFoundError, RunStoreError
 from rundra.persistence.json_store import JsonRunStore
 from rundra.persistence.purge_store import PurgeReceiptStore
 from rundra.persistence.submission_store import SubmissionReceiptStore
@@ -800,6 +800,8 @@ def campaign_submit_operation(
             cancellation_failures: list[str] = []
             for index, launch in enumerate(plan.launches):
                 child = record.launches[index]
+                if submitter is None:
+                    SubmissionReceiptStore(data_dir).reserve_child(child.run_id)
                 record = _update_campaign_launch(
                     store, record, index, CampaignSubmissionState.SUBMITTING
                 )
@@ -820,7 +822,11 @@ def campaign_submit_operation(
                     )
                     continue
                 assert result.error is not None
-                unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
+                unknown = result.error.code in {
+                    "SUBMISSION_OUTCOME_UNKNOWN",
+                    "TASK_STATE_PERSISTENCE_FAILED",
+                    "RUN_STORE_ERROR",
+                }
                 state = (
                     CampaignSubmissionState.UNKNOWN
                     if unknown
@@ -933,6 +939,63 @@ def campaign_resume_operation(
             if uncertain:
                 index = uncertain[0]
                 child = record.launches[index]
+                receipts = SubmissionReceiptStore(data_dir)
+                if (
+                    child.submission_state is CampaignSubmissionState.SUBMITTING
+                    and receipts.undispatched(child.run_id)
+                ):
+                    # The campaign lifecycle lock excludes another submitter.
+                    # Older campaigns without a reservation remain fail-closed.
+                    runs = JsonRunStore(data_dir)
+                    try:
+                        partial = runs.load(child.run_id)
+                    except RunNotFoundError:
+                        sidecar = SqliteTaskStore(data_dir)
+                        if sidecar.path(
+                            child.run_id
+                        ).exists() and sidecar.has_submission_evidence(child.run_id):
+                            raise RunStoreError(
+                                "Reserved child already has scheduler identities"
+                            )
+                        record = _update_campaign_launch(
+                            store, record, index, CampaignSubmissionState.PENDING
+                        )
+                        uncertain = ()
+                    else:
+                        if partial.run.state in {
+                            ExecutionState.CREATED,
+                            ExecutionState.STAGING,
+                        }:
+                            # Do not reuse a workspace whose staging was interrupted.
+                            if (
+                                partial.scheduler_job_ids
+                                or partial.task_scheduler_ids
+                                or (
+                                    partial.preparation
+                                    and partial.preparation.builder_scheduler_id
+                                )
+                            ):
+                                raise RunStoreError(
+                                    "Reserved child already has scheduler identities"
+                                )
+                            failed = replace(
+                                partial,
+                                run=replace(
+                                    partial.run,
+                                    state=ExecutionState.FAILED,
+                                    tasks=tuple(
+                                        replace(task, state=ExecutionState.FAILED)
+                                        for task in partial.run.tasks
+                                    ),
+                                ),
+                                native_state="INTERRUPTED_BEFORE_DISPATCH",
+                                completed_at=clock(),
+                            )
+                            runs.update(failed, expected=partial)
+                            receipts.release_child(child.run_id)
+            if uncertain:
+                index = uncertain[0]
+                child = record.launches[index]
                 recovered = active_resumer(child.run_id, data_dir)
                 if not recovered.ok:
                     assert recovered.error is not None
@@ -1021,6 +1084,8 @@ def campaign_resume_operation(
                 child = record.launches[index]
                 if child.submission_state is not CampaignSubmissionState.PENDING:
                     continue
+                if submitter is None:
+                    SubmissionReceiptStore(data_dir).reserve_child(child.run_id)
                 record = _update_campaign_launch(
                     store, record, index, CampaignSubmissionState.SUBMITTING
                 )
@@ -1039,7 +1104,11 @@ def campaign_resume_operation(
                     )
                     continue
                 assert result.error is not None
-                unknown = result.error.code == "SUBMISSION_OUTCOME_UNKNOWN"
+                unknown = result.error.code in {
+                    "SUBMISSION_OUTCOME_UNKNOWN",
+                    "TASK_STATE_PERSISTENCE_FAILED",
+                    "RUN_STORE_ERROR",
+                }
                 record = _update_campaign_launch(
                     store,
                     record,
@@ -1964,11 +2033,11 @@ def _resume_campaign_child(
             "resume", OperationError("RUN_STORE_ERROR", str(error))
         )
     if (
-        current.run.state is ExecutionState.FAILED
-        and current.native_state == "SUBMISSION_CONFIRMED_NOT_SUBMITTED"
+        current.run.state in {ExecutionState.FAILED, ExecutionState.CANCELLED}
+        and not current.scheduler_job_ids
     ):
         return OperationResult.success(
-            "resume", CampaignChildRecovery(run_id, False, "resolved_not_submitted")
+            "resume", CampaignChildRecovery(run_id, False, "not_submitted")
         )
     result = resume_operation(str(run_id), run_store, SubmissionReceiptStore(data_dir))
     if not result.ok:

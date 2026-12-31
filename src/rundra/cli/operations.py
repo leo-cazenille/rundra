@@ -137,6 +137,7 @@ from rundra.orchestration.shards import (
     read_verified_shard_index,
 )
 from rundra.persistence import (
+    JsonRunStore,
     PurgeReceiptStore,
     RunNotFoundError,
     RunStore,
@@ -2087,6 +2088,12 @@ def run_operation(
             provenance=GitProvenanceCapture(),
             progress=progress,
             task_store=task_store,
+            submission_receipts=(
+                SubmissionReceiptStore(store.data_dir)
+                if isinstance(store, JsonRunStore)
+                and scheduler_capabilities(target.scheduler.kind).detached_submission
+                else None
+            ),
         )
         result = service.execute_one(
             RunExecutionRequest(

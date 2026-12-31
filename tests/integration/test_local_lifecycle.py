@@ -442,10 +442,14 @@ def test_preparation_job_is_submitted_before_dependent_scientific_work(
         transport=transport,
         run_id_factory=lambda: _RUN_ID,
         framework_version="0.1.0.dev0",
+        submission_receipts=SubmissionReceiptStore(tmp_path / "records"),
     )
 
     result = service.execute_one(request)
 
+    receipts = SubmissionReceiptStore(tmp_path / "records")
+    assert receipts.preparation().load(_RUN_ID).scheduler_job_ids == ("900",)
+    assert receipts.load(_RUN_ID).scheduler_job_ids == ("local-science-reference",)
     assert scheduler.dependencies == [SchedulerReference("900")]
     assert len(scheduler.preparation_groups) == 1
     assert scheduler.preparation_groups[0].role is SchedulerSubmissionRole.PREPARATION

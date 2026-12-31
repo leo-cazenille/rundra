@@ -476,6 +476,38 @@ class SubmissionReceiptStore:
                 f"Invalid scheduler submission receipt for Run {run_id}: {error}"
             ) from error
 
+    def preparation(self) -> SubmissionReceiptStore:
+        """Keep builder and scientific receipts independent for the same Run ID."""
+        return SubmissionReceiptStore(self.data_dir / "preparation")
+
+    def reserve_child(self, run_id: RunId) -> None:
+        """Persist proof that a campaign child has not yet reached dispatch."""
+        try:
+            self._root.mkdir(parents=True, exist_ok=True)
+            self.path(run_id).with_suffix(".reserved").touch(mode=0o600)
+            self._sync_root()
+        except OSError as error:
+            raise RunStoreError(f"Cannot reserve campaign child {run_id}") from error
+
+    def undispatched(self, run_id: RunId) -> bool:
+        marker = self.path(run_id).with_suffix(".reserved")
+        return (
+            marker.is_file()
+            and not marker.is_symlink()
+            and not self.path(run_id).exists()
+            and not self.preparation().path(run_id).exists()
+        )
+
+    def release_child(self, run_id: RunId) -> None:
+        """Consume the reservation before any potentially side-effecting call."""
+        try:
+            self.path(run_id).with_suffix(".reserved").unlink()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise RunStoreError(f"Cannot release campaign child {run_id}") from error
+        self._sync_root()
+
     def path(self, run_id: RunId) -> Path:
         if type(run_id) is not RunId:
             raise TypeError("SubmissionReceiptStore requires a RunId")

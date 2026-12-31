@@ -934,6 +934,41 @@ class OrchestrationService:
         """Stage and submit one Task, returning once its reference is durable."""
         return self._execute_one(request, wait=False)
 
+    def _recover_builder(
+        self, record: RunRecord, receipts: SubmissionReceiptStore
+    ) -> tuple[RunRecord, str]:
+        run_id = record.run.id
+        receipt = receipts.load(run_id)
+        if receipt.outcome is SubmissionReceiptOutcome.OPERATOR_RESOLVED:
+            self._require_no_submission(record, receipt.format_version)
+            return self._finish_operator_resolution(record), "resolved_not_submitted"
+        if receipt.outcome is SubmissionReceiptOutcome.REJECTED:
+            if record.run.state is ExecutionState.STAGING:
+                self._fail_before_completion(record, "PREPARATION_SUBMISSION_FAILED")
+            return self.store.load(run_id), "rejected"
+        if not receipt.completed:
+            raise OrchestrationError(
+                code="SUBMISSION_OUTCOME_UNKNOWN",
+                message=f"Run {run_id} preparation submission is uncertain. Check the builder job before resolving; do not resubmit.",
+                run_id=run_id,
+            )
+        if len(receipt.scheduler_job_ids) != 1 or record.preparation is None:
+            raise RunStoreError(f"Run {run_id} has an inconsistent preparation receipt")
+        builder = receipt.scheduler_job_ids[0]
+        if record.preparation.builder_scheduler_id is None:
+            self.store.update(_with_builder(record, builder), expected=record)
+        elif record.preparation.builder_scheduler_id != builder:
+            raise RunStoreError(f"Run {run_id} has conflicting preparation job IDs")
+        raise OrchestrationError(
+            code="PREPARATION_ONLY",
+            message=(
+                f"Run {run_id} has preparation job {builder} but no scientific "
+                f"submission receipt. Inspect it, then use 'rundr cancel {run_id}' "
+                "to close the interrupted Run. No job was resubmitted."
+            ),
+            run_id=run_id,
+        )
+
     def recover_submission(self, run_id: RunId) -> tuple[RunRecord, str]:
         """Adopt a completed receipt or report an already durable submission."""
         if type(run_id) is not RunId:
@@ -948,6 +983,12 @@ class OrchestrationService:
             record = self.store.load(run_id)
             if record.scheduler_job_ids:
                 return record, "found"
+            builders = self._submission_receipts.preparation()
+            if (
+                not self._submission_receipts.path(run_id).exists()
+                and builders.path(run_id).exists()
+            ):
+                return self._recover_builder(record, builders)
             try:
                 receipt = self._submission_receipts.load(run_id)
             except RunStoreError as error:
@@ -1159,7 +1200,17 @@ class OrchestrationService:
                     run_id=run_id,
                 )
             try:
-                receipt = self._submission_receipts.load(run_id)
+                selected = self._submission_receipts
+                if (
+                    not selected.path(run_id).exists()
+                    and selected.preparation().path(run_id).exists()
+                ):
+                    if record.preparation and record.preparation.builder_scheduler_id:
+                        raise RunStoreError(
+                            f"Run {run_id} already has a preparation job"
+                        )
+                    selected = selected.preparation()
+                receipt = selected.load(run_id)
                 self._require_no_submission(record, receipt.format_version)
                 if receipt.outcome is SubmissionReceiptOutcome.OPERATOR_RESOLVED:
                     return self._finish_operator_resolution(record)
@@ -1168,7 +1219,7 @@ class OrchestrationService:
                         f"Run {run_id} is {record.run.state.value}, not an uncertain "
                         "scheduler submission"
                     )
-                self._submission_receipts.resolve_not_submitted(
+                selected.resolve_not_submitted(
                     receipt,
                     updated_at=self._clock(),
                 )
@@ -1184,6 +1235,18 @@ class OrchestrationService:
         self, request: RunExecutionRequest, *, wait: bool
     ) -> RunExecutionResult:
         self._validate_request(request)
+        run_id = self._run_id_factory()
+        if type(run_id) is not RunId:
+            raise TypeError("Run ID factory must return a RunId")
+        with self.store.operation_lock(run_id):
+            record, workspace, scheduled_units = self._stage_and_submit(request, run_id)
+        if not wait:
+            return RunExecutionResult(record, workspace)
+        return self._wait_and_fetch(request, record, workspace, scheduled_units)
+
+    def _stage_and_submit(
+        self, request: RunExecutionRequest, run_id: RunId
+    ) -> tuple[RunRecord, StagedWorkspace, tuple[ExecutionUnit, ...]]:
         units = request.plan.units
         task_total = (
             request.compact_plan.task_space.task_count
@@ -1191,9 +1254,6 @@ class OrchestrationService:
             and request.compact_plan.task_space is not None
             else len(units)
         )
-        run_id = self._run_id_factory()
-        if type(run_id) is not RunId:
-            raise TypeError("Run ID factory must return a RunId")
         provenance = GitProvenance()
         if self._provenance is not None and request.remote_source_root is None:
             try:
@@ -1330,48 +1390,74 @@ class OrchestrationService:
                     run_id=run_id,
                 )
             resources, _ = route_scheduler_resources(resources, request.plan.target)
-            try:
-                preparation_submission = self._scheduler.submit(
-                    SchedulerGroup(
-                        (
-                            SchedulerUnit(
-                                TaskId.from_ordinal(0),
-                                build_remote_preparation_command(
-                                    request.remote_preparation,
-                                    workspace,
-                                    scratch_policy=request.plan.target.execution_storage,
-                                ),
-                                resources,
-                            ),
+            group = SchedulerGroup(
+                (
+                    SchedulerUnit(
+                        TaskId.from_ordinal(0),
+                        build_remote_preparation_command(
+                            request.remote_preparation,
+                            workspace,
+                            scratch_policy=request.plan.target.execution_storage,
                         ),
-                        role=SchedulerSubmissionRole.PREPARATION,
-                    )
+                        resources,
+                    ),
+                ),
+                role=SchedulerSubmissionRole.PREPARATION,
+            )
+            builders = (
+                self._submission_receipts.preparation()
+                if self._submission_receipts
+                else None
+            )
+            intent = None
+            if builders is not None:
+                intent = builders.begin(
+                    run_id, (TaskId.from_ordinal(0),), self._clock()
                 )
+                assert self._submission_receipts is not None
+                self._submission_receipts.release_child(run_id)
+            try:
+                preparation_submission = self._scheduler.submit(group)
                 preparation_reference = preparation_submission.reference
             except Exception as error:
+                rejected = (
+                    isinstance(error, SchedulerSubmissionFailure)
+                    and error.outcome is SchedulerSubmissionOutcome.REJECTED
+                )
+                if builders is not None and intent is not None:
+                    persist = builders.reject if rejected else builders.mark_uncertain
+                    persist(
+                        intent,
+                        backend=record.run.target.scheduler.kind,
+                        phase="preparation_submit",
+                        failure_classification="scheduler_rejected"
+                        if rejected
+                        else "scheduler_outcome_uncertain",
+                        exit_code=error.exit_code
+                        if isinstance(error, SchedulerSubmissionFailure)
+                        else None,
+                        updated_at=self._clock(),
+                    )
+                    if not rejected:
+                        raise OrchestrationError(
+                            code="SUBMISSION_OUTCOME_UNKNOWN",
+                            message=f"Run {run_id} preparation submission outcome is unknown. Use 'rundr resume {run_id}'; do not resubmit.",
+                            run_id=run_id,
+                        ) from error
                 self._fail_before_completion(record, "PREPARATION_SUBMISSION_FAILED")
                 raise OrchestrationError(
                     code="PREPARATION_SUBMISSION_FAILED",
                     message=f"Run {run_id} preparation submission failed: {error}",
                     run_id=run_id,
                 ) from error
-            assert record.preparation is not None
-            updated = replace(
-                record,
-                preparation=replace(
-                    record.preparation,
-                    builder_scheduler_id=preparation_reference.native_id,
-                    builder_status=ExecutionState.SUBMITTED.value,
-                    logs=(
-                        request.plan.target.workspace
-                        / ".rundra-scheduler-logs"
-                        / f"{preparation_reference.native_id}.stdout",
-                        request.plan.target.workspace
-                        / ".rundra-scheduler-logs"
-                        / f"{preparation_reference.native_id}.stderr",
-                    ),
-                ),
-            )
+            if builders is not None and intent is not None:
+                builders.complete(
+                    intent,
+                    (preparation_reference.native_id,),
+                    {TaskId.from_ordinal(0): preparation_reference.native_id},
+                    self._clock(),
+                )
+            updated = _with_builder(record, preparation_reference.native_id)
             self.store.update(updated, expected=record)
             record = updated
             self._report(
@@ -1505,6 +1591,7 @@ class OrchestrationService:
                     submission_started_at,
                     backend=record.run.target.scheduler.kind,
                 )
+            submission_receipts.release_child(run_id)
         try:
             if (
                 preparation_reference is not None
@@ -1815,8 +1902,18 @@ class OrchestrationService:
             len(units),
         )
 
-        if not wait:
-            return RunExecutionResult(record, workspace)
+        return record, workspace, scheduled_units
+
+    def _wait_and_fetch(
+        self,
+        request: RunExecutionRequest,
+        record: RunRecord,
+        workspace: StagedWorkspace,
+        scheduled_units: tuple[ExecutionUnit, ...],
+    ) -> RunExecutionResult:
+        units = request.plan.units
+        run_id = record.run.id
+        task_native_ids = record.task_scheduler_ids
 
         try:
             lifecycle = SchedulerLifecycleService(
@@ -2625,6 +2722,20 @@ def _parse_compact_journal_text(
             continue
         raise ValueError("Compact bundled Task journal is malformed")
     return started, finished
+
+
+def _with_builder(record: RunRecord, native_id: str) -> RunRecord:
+    assert record.preparation is not None
+    logs = record.run.target.workspace / ".rundra-scheduler-logs"
+    return replace(
+        record,
+        preparation=replace(
+            record.preparation,
+            builder_scheduler_id=native_id,
+            builder_status=ExecutionState.SUBMITTED.value,
+            logs=(logs / f"{native_id}.stdout", logs / f"{native_id}.stderr"),
+        ),
+    )
 
 
 def _with_execution_state(record: RunRecord, state: ExecutionState) -> RunRecord:

@@ -274,6 +274,53 @@ def test_campaign_submit_reserves_ids_and_cancels_prior_children(
     ]
 
 
+def test_resume_before_child_dispatch_reuses_reserved_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    experiment = _write_inputs(
+        tmp_path,
+        campaigns="""\
+  interrupted:
+    launches:
+      - {name: first, seed: 1}
+      - {name: second, seed: 2}
+""",
+    )
+    planned = campaign_plan_operation(
+        experiment,
+        campaign_name="interrupted",
+        targets_file=tmp_path / "targets.yaml",
+        data_dir=tmp_path / "records",
+    )
+    assert planned.value is not None
+    campaign_id = CampaignId("campaign_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    calls: list[RunId] = []
+
+    def interrupted(
+        source: Path,
+        launch: CampaignLaunchPlanValue,
+        run_id: RunId,
+        confirmed: int | None,
+    ) -> OperationResult[RunId]:
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return OperationResult.success("submit", run_id)
+
+    monkeypatch.setattr(
+        "rundra.cli.campaign_operations._submit_campaign_child", interrupted
+    )
+    with pytest.raises(KeyboardInterrupt):
+        campaign_submit_operation(
+            planned.value,
+            campaign_id_factory=lambda: campaign_id,
+            framework_version="test",
+        )
+    resumed = campaign_resume_operation(planned.value, campaign_id)
+    assert resumed.ok, resumed.error
+    assert len(calls) == 3 and calls[0] == calls[1] != calls[2]
+
+
 def test_campaign_submit_unknown_outcome_halts_without_policy_action(
     tmp_path: Path,
 ) -> None:

@@ -36,6 +36,10 @@ class JsonRunStore:
             raise TypeError("JsonRunStore root must be a Path")
         self._root = root
 
+    @property
+    def data_dir(self) -> Path:
+        return self._root
+
     def create(self, record: RunRecord) -> None:
         """Atomically create a record without replacing an existing Run."""
         self._require_record(record)
