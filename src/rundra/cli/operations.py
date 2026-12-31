@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import secrets
+import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -31,6 +33,7 @@ from rundra.cli.run_explanation import (
     explain_record,
     last_scheduler_observation_at,
 )
+from rundra.cli.shard_coverage import collect_coverage
 from rundra.config.errors import ConfigError
 from rundra.config.experiments import load_experiment
 from rundra.config.launch import (
@@ -110,6 +113,7 @@ from rundra.orchestration.planner import (
     expand_seeds,
     validate_task_confirmation,
 )
+from rundra.orchestration.polling import PollCadence, observe_many
 from rundra.orchestration.preparation import (
     PreparationError,
     RemotePreparationSpec,
@@ -2793,6 +2797,7 @@ def wait_operation(
     *,
     timeout: float | None = None,
     poll_interval: float = 2.0,
+    adaptive: bool = False,
     scheduler: Scheduler | None = None,
     transport: Transport | None = None,
     task_store: SqliteTaskStore | None = None,
@@ -2841,6 +2846,7 @@ def wait_operation(
     }
     consecutive_query_failures = 0
     last_value: StatusValue | None = None
+    cadence = PollCadence(poll_interval, adaptive)
     while True:
         with command_deadline(query_deadline):
             status = status_operation(
@@ -2869,7 +2875,7 @@ def wait_operation(
                         )
                     return OperationResult.failure("wait", status.error)
                 if consecutive_query_failures < query_failure_limit:
-                    delay = float(poll_interval)
+                    delay = cadence.retry_delay(consecutive_query_failures)
                     if timeout is not None:
                         delay = min(delay, max(0.0, float(timeout) - elapsed))
                     sleeper(delay)
@@ -2925,10 +2931,20 @@ def wait_operation(
             return OperationResult.success(
                 "wait", WaitValue(value, False, True, float(elapsed))
             )
-        delay = float(poll_interval)
+        delay = cadence.next_delay(_wait_progress(value))
         if timeout is not None:
             delay = min(delay, max(0.0, float(timeout) - elapsed))
         sleeper(delay)
+
+
+def _wait_progress(value: StatusValue) -> tuple[object, ...]:
+    return (
+        value.state,
+        value.native_state,
+        value.task_counts,
+        value.active_workers,
+        value.preparation,
+    )
 
 
 def _stale_status(status: StatusValue) -> StatusValue:
@@ -2946,6 +2962,7 @@ def await_runs_operation(
     until: str = "all",
     timeout: float | None = None,
     poll_interval: float = 15.0,
+    adaptive: bool = False,
     fail_on_run_failure: bool = False,
     scheduler: Scheduler | None = None,
     transport: Transport | None = None,
@@ -3047,19 +3064,32 @@ def await_runs_operation(
     }
     consecutive_query_failures = 0
     last_statuses: tuple[StatusValue, ...] | None = None
+    cadence = PollCadence(poll_interval, adaptive)
+
+    def observe(run_id: str) -> OperationResult[StatusValue]:
+        with command_deadline(query_deadline):
+            return status_operation(
+                run_id,
+                store,
+                scheduler=scheduler,
+                transport=transport,
+                task_store=task_store,
+                retry_sleeper=sleeper,
+                summary=True,
+            )
+
     while True:
         statuses: list[StatusValue] = []
         retry_snapshot = False
-        for run_id in selected:
-            with command_deadline(query_deadline):
-                status = status_operation(
-                    run_id,
-                    store,
-                    scheduler=scheduler,
-                    transport=transport,
-                    task_store=task_store,
-                    retry_sleeper=sleeper,
-                )
+        observations = observe_many(
+            selected,
+            observe,
+            parallel=scheduler is None
+            and transport is None
+            and sleeper is sleep
+            and type(store) is JsonRunStore,
+        )
+        for run_id, status in zip(selected, observations, strict=True):
             if not status.ok:
                 assert status.error is not None
                 if (
@@ -3118,9 +3148,11 @@ def await_runs_operation(
                     )
                 return OperationResult.failure("await", status.error)
             assert status.value is not None
-            statuses.append(replace(status.value, task_details=()))
+            statuses.append(
+                replace(status.value, task_details=(), task_details_included=True)
+            )
         if retry_snapshot:
-            delay = float(poll_interval)
+            delay = cadence.retry_delay(consecutive_query_failures)
             elapsed = max(0.0, monotonic_clock() - started)
             if timeout is not None:
                 delay = min(delay, max(0.0, float(timeout) - elapsed))
@@ -3144,7 +3176,7 @@ def await_runs_operation(
             return complete(value)
         if timeout is not None and elapsed >= float(timeout):
             return complete(replace(value, timed_out=True))
-        delay = float(poll_interval)
+        delay = cadence.next_delay(tuple(_wait_progress(item) for item in statuses))
         if timeout is not None:
             delay = min(delay, max(0.0, float(timeout) - elapsed))
         sleeper(delay)
@@ -3219,18 +3251,17 @@ def list_runs_operation(
             "list",
             ListRunsValue(
                 tuple(
-                    status if include_tasks else replace(status, task_details=())
-                    for status in (
+                    replace(
                         _status_value(
                             record,
-                            (
-                                task_store.counts(record.run.id).execution
-                                if record.is_compact and task_store is not None
-                                else None
-                            ),
-                        )
-                        for record in page
+                            task_store.counts(record.run.id).execution
+                            if record.is_compact and task_store is not None
+                            else None,
+                            include_tasks=include_tasks,
+                        ),
+                        task_details_included=True,
                     )
+                    for record in page
                 ),
                 offset,
                 limit,
@@ -3984,7 +4015,16 @@ def _fetch_operation_locked(
             task_store=task_store,
         )
     try:
-        retrieval_states = _task_retrieval_states(record, task_store)
+        retrieval_states = (
+            {
+                task_id: task_store.get(
+                    record.run.id, int(task_id.value.removeprefix("task_"))
+                ).retrieval_state
+                for task_id in selected
+            }
+            if record.is_compact and task_store is not None and tasks is not None
+            else _task_retrieval_states(record, task_store)
+        )
     except RunStoreError as store_error:
         return OperationResult.failure(
             "fetch", _run_store_operation_error(store_error, record.run.id)
@@ -4256,6 +4296,9 @@ def _fetch_compact_shards_locked(
             selected=selected,
             select_all=select_all,
             task_total=task_total,
+            known_shards=()
+            if select_all
+            else task_store.known_result_shards(record.run.id, selected),
         )
         if extract:
             artifacts = (
@@ -4272,7 +4315,7 @@ def _fetch_compact_shards_locked(
             shard_rows,
             selected=None if select_all else selected,
         )
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
         try:
             if select_all:
                 task_store.fail_pending_retrieval(record.run.id)
@@ -4349,13 +4392,28 @@ def _fetch_complete_compact_shards(
     selected: tuple[TaskId, ...],
     select_all: bool,
     task_total: int,
-) -> tuple[tuple[Artifact, ...], tuple[tuple[str, Mapping[TaskId, int]], ...]]:
+    known_shards: tuple[str, ...] = (),
+) -> tuple[tuple[Artifact, ...], Iterable[tuple[str, Mapping[TaskId, int]]]]:
     artifacts: tuple[Artifact, ...] = ()
+    patterns: tuple[str, ...] = (".rundra-shards/*.tar", ".rundra-shards/*.sha256")
+    if (
+        not select_all
+        and known_shards
+        and all(
+            re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.tar", name)
+            for name in known_shards
+        )
+    ):
+        patterns = tuple(
+            f".rundra-shards/{name}{suffix}"
+            for name in known_shards
+            for suffix in ("", ".sha256")
+        )
     for attempt in range(_SHARD_VISIBILITY_ATTEMPTS):
         fetched = stager.fetch(
             FetchRequest(
                 workspace,
-                (".rundra-shards/*.tar", ".rundra-shards/*.sha256"),
+                patterns,
                 destination,
                 mode,
             )
@@ -4370,28 +4428,20 @@ def _fetch_complete_compact_shards(
             if artifact.kind is ArtifactKind.OUTPUT_SHARD
             and str(artifact.path).endswith(".tar")
         )
-        rows = tuple(_verified_shard_rows(record, shard_paths))
-        covered: set[TaskId] = set()
-        for _name, task_exit_codes in rows:
-            overlap = covered.intersection(task_exit_codes)
-            if overlap:
-                raise ValueError(
-                    "Result shards contain duplicate Task "
-                    f"{min(str(task_id) for task_id in overlap)}"
-                )
-            covered.update(task_exit_codes)
-        complete = (
-            len(covered) == task_total
-            if select_all
-            else set(selected).issubset(covered)
+        covered, rows = collect_coverage(
+            _verified_shard_rows(record, shard_paths),
+            total=record.task_space.task_count
+            if record.task_space is not None
+            else None,
+            selected=None if select_all else selected,
         )
-        if complete:
+        if covered == task_total:
             return artifacts, rows
         if attempt + 1 < _SHARD_VISIBILITY_ATTEMPTS:
             sleep(0.25 * (2**attempt))
             continue
         raise ValueError(
-            f"Result shards cover {len(covered)} of {task_total} requested Tasks"
+            f"Result shards cover {covered} of {task_total} requested Tasks"
         )
     raise AssertionError("compact shard visibility attempts must be positive")
 
@@ -4486,7 +4536,7 @@ def _status_value(
     if compact_counts is None:
         for task in record.run.tasks:
             counts[task.state.value] = counts.get(task.state.value, 0) + 1
-    retrieval_states = _task_retrieval_states(record)
+    retrieval_states = _task_retrieval_states(record) if include_tasks else {}
     return StatusValue(
         run_id=record.run.id,
         experiment=record.run.experiment_name,
@@ -4744,7 +4794,8 @@ def _extract_fetched_shards(
                     size_bytes=path.stat().st_size,
                 )
             )
-        covered.update(shard_tasks)
+        if selected_names is not None:
+            covered.update(shard_tasks)
     missing = set() if selected_names is None else set(selected_names) - covered
     if missing:
         raise ValueError(f"Result shards do not contain selected Task {min(missing)}")

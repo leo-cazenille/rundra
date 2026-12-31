@@ -62,6 +62,7 @@ from rundra.domain.placement import PlacementDecision
 from rundra.domain.preparation import PreparationStorageConfig
 from rundra.domain.scaling import SeedRange
 from rundra.domain.states import ExecutionState
+from rundra.orchestration.polling import PollCadence, observe_many
 from rundra.orchestration.service import _DEFAULT_QUERY_FAILURE_LIMIT
 from rundra.persistence.campaign_store import JsonCampaignStore
 from rundra.persistence.errors import RunNotFoundError, RunStoreError
@@ -1203,15 +1204,18 @@ def campaign_status_operation(
         CampaignSubmissionState.SUBMITTED,
         CampaignSubmissionState.CANCELLED,
     }
-    for launch in record.launches:
+
+    def observe(launch: CampaignLaunchRecord) -> OperationResult[StatusValue] | None:
+        if launch.submission_state not in observable:
+            return None
+        return status_operation(
+            str(launch.run_id), run_store, task_store=task_store, summary=summary
+        )
+
+    observations = observe_many(record.launches, observe)
+    for launch, result in zip(record.launches, observations, strict=True):
         status = None
-        if launch.submission_state in observable:
-            result = status_operation(
-                str(launch.run_id),
-                run_store,
-                task_store=task_store,
-                summary=summary,
-            )
+        if result is not None:
             if not result.ok:
                 assert result.error is not None
                 return OperationResult.failure(
@@ -1242,6 +1246,7 @@ def campaign_wait_operation(
     *,
     timeout: float | None = None,
     poll_interval: float = 2.0,
+    adaptive: bool = False,
     sleeper: Callable[[float], None] = sleep,
     monotonic_clock: Callable[[], float] = monotonic,
     query_failure_limit: int = _DEFAULT_QUERY_FAILURE_LIMIT,
@@ -1268,6 +1273,7 @@ def campaign_wait_operation(
     started = monotonic_clock()
     query_deadline = deadline_after(timeout)
     failures = 0
+    cadence = PollCadence(poll_interval, adaptive)
     while True:
         with command_deadline(query_deadline):
             result = campaign_status_operation(campaign_id, data_dir, summary=True)
@@ -1298,11 +1304,8 @@ def campaign_wait_operation(
                         },
                     ),
                 )
-            sleeper(
-                poll_interval
-                if timeout is None
-                else min(poll_interval, timeout - elapsed)
-            )
+            delay = cadence.retry_delay(failures)
+            sleeper(delay if timeout is None else min(delay, timeout - elapsed))
             continue
         failures = 0
         assert result.value is not None
@@ -1317,7 +1320,17 @@ def campaign_wait_operation(
             return OperationResult.success(
                 "wait", CampaignWaitValue(result.value, True, elapsed)
             )
-        delay = poll_interval
+        delay = cadence.next_delay(
+            (
+                result.value.state,
+                result.value.task_counts,
+                tuple(
+                    (item.status.native_state, item.status.preparation)
+                    for item in result.value.launches
+                    if item.status is not None
+                ),
+            )
+        )
         if timeout is not None:
             delay = min(delay, max(0.0, timeout - elapsed))
         sleeper(delay)

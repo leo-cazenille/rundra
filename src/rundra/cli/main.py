@@ -1408,6 +1408,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.data_dir,
                 timeout=arguments.timeout,
                 poll_interval=arguments.poll_interval,
+                adaptive=not any(
+                    arg.partition("=")[0] == "--poll-interval" for arg in raw_arguments
+                ),
                 query_failure_limit=arguments.query_failure_limit,
             )
         else:
@@ -1416,6 +1419,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 JsonRunStore(arguments.data_dir),
                 timeout=arguments.timeout,
                 poll_interval=arguments.poll_interval,
+                adaptive=not any(
+                    arg.partition("=")[0] == "--poll-interval" for arg in raw_arguments
+                ),
                 query_failure_limit=arguments.query_failure_limit,
                 task_store=SqliteTaskStore(arguments.data_dir),
                 progress=progress,
@@ -1432,6 +1438,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 until=arguments.until,
                 timeout=arguments.timeout,
                 poll_interval=arguments.poll_interval,
+                adaptive=not any(
+                    arg.partition("=")[0] == "--poll-interval" for arg in raw_arguments
+                ),
                 query_failure_limit=arguments.query_failure_limit,
                 fail_on_run_failure=arguments.fail_on_run_failure,
                 task_store=SqliteTaskStore(arguments.data_dir),
