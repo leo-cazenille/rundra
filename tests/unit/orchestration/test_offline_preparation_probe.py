@@ -15,7 +15,9 @@ from rundra.domain.preparation import (
 )
 from rundra.orchestration.preparation import (
     _publish_image_receipt,
+    _receipt_shell,
     _remote_image_digest_command,
+    _trusted_image_receipt,
     probe_remote_offline_preparation,
     remote_builder_version,
     resolve_remote_unpinned_prebuilt,
@@ -145,6 +147,67 @@ def test_remote_image_digest_command_uses_tab_delimited_receipt(
         env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
     )
     assert candidate.returncode == 91
+
+
+def test_remote_receipt_preserves_nanoseconds_with_rounding_stat(
+    tmp_path: Path,
+) -> None:
+    image = tmp_path / "cached image.sif"
+    image.write_bytes(b"immutable image")
+    digest = "b" * 64
+    _publish_image_receipt(image, digest)
+    receipt = image.with_name(f"{image.name}.receipt")
+    original = receipt.read_text(encoding="ascii")
+    # Simulate a stat implementation that loses a single nanosecond.
+    prefix, fraction = original.rstrip().rsplit(".", 1)
+    rounded = f"{prefix}.{int(fraction) ^ 1:09d}\n"
+    fake_stat = tmp_path / "stat"
+    fake_stat.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        "  --version) printf '%s\\n' 'stat (uutils coreutils) 0.10.0' ;;\n"
+        "  *) printf '%s\\n' \"$ROUNDED_IDENTITY\" ;;\n"
+        "esac\n",
+        encoding="ascii",
+    )
+    fake_stat.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ROUNDED_IDENTITY": rounded.split("\t")[2].strip(),
+    }
+    command = _remote_image_digest_command(image)
+
+    def remote_digest() -> str:
+        return subprocess.check_output(command.argv, env=env, text=True).split()[0]
+
+    assert remote_digest() == digest
+    receipt.chmod(0o644)
+    receipt.write_text(rounded, encoding="ascii")
+    receipt.chmod(0o444)
+    assert remote_digest() != digest
+
+    publish = (
+        _receipt_shell() + 'image=$1; receipt=$image.receipt; write_image_receipt "$2"'
+    )
+    subprocess.run(
+        ("sh", "-c", publish, "publish", str(image), digest), env=env, check=True
+    )
+    assert _trusted_image_receipt(image, digest)
+
+
+def test_remote_receipt_without_exact_stat_requires_hashing(tmp_path: Path) -> None:
+    image = tmp_path / "image.sif"
+    image.write_bytes(b"immutable image")
+    _publish_image_receipt(image, "b" * 64)
+    fake_hash = tmp_path / "sha256sum"
+    fake_hash.write_text("#!/bin/sh\nexit 91\n", encoding="ascii")
+    fake_hash.chmod(0o755)
+    command = _remote_image_digest_command(image)
+    completed = subprocess.run(
+        ("/bin/sh", *command.argv[1:]), env={"PATH": str(tmp_path)}, check=False
+    )
+    assert completed.returncode == 91
 
 
 def test_remote_unpinned_image_is_measured_before_cache_identity() -> None:

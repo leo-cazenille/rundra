@@ -654,13 +654,27 @@ def _strict_image_verification() -> bool:
 
 
 def _receipt_shell() -> str:
-    """The local and GNU stat implementations share a v2 identity format."""
+    """Match the local v2 identity without rounding the change timestamp."""
     return (
         "strict_image_check="
         + ("true" if _strict_image_verification() else "false")
         + r"""
 image_identity() {
-  LC_ALL=C stat -c '%d:%i:%s:%.9Z' -- "$image"
+  # uutils stat converts %Z through a float, even at nine decimal places.
+  case "$(LC_ALL=C stat --version 2>/dev/null)" in
+    "stat (GNU coreutils) "*)
+      LC_ALL=C stat -c '%d:%i:%s:%.9Z' -- "$image"
+      return
+      ;;
+  esac
+  # An empty identity disables receipt reuse and publication, not hashing.
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 -I -S -c '
+import os, sys
+info = os.stat(sys.argv[1])
+seconds, nanos = divmod(info.st_ctime_ns, 1000000000)
+print("%d:%d:%d:%d.%09d" % (info.st_dev, info.st_ino, info.st_size, seconds, nanos))
+' "$image"
 }
 read_image_receipt() {
   [ "$strict_image_check" = false ] || return 1
@@ -674,6 +688,7 @@ read_image_receipt() {
 }
 write_image_receipt() {
   identity=$(image_identity) || return 1
+  [ -n "$identity" ] || return 0
   receipt_tmp=$(mktemp "$receipt.XXXXXX") || return 1
   printf '2\t%s\t%s\n' "$1" "$identity" > "$receipt_tmp"
   chmod a-w -- "$receipt_tmp"

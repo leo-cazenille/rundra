@@ -25,7 +25,8 @@ All notable user-visible changes are recorded here.
   snapshot. Preparation and staging use the same exclusion.
 - Rundra checks image identity and verifies copied image bytes before
   publishing a cache receipt. Older receipts can trigger a fresh measurement;
-  no manual cache migration is needed.
+  no manual cache migration is needed. On targets with non-GNU `stat`, Rundra
+  uses Python 3 for exact timestamps or rehashes the image if unavailable.
 - Result ingestion checks shard coverage for each transaction. Partial
   campaign exports distinguish work that was never submitted from missing
   records for submitted children.
