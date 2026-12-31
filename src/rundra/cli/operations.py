@@ -48,6 +48,7 @@ from rundra.config.targets import (
     load_targets,
     load_targets_config,
 )
+from rundra.deadlines import command_deadline, deadline_after
 from rundra.domain.models import (
     Artifact,
     ArtifactKind,
@@ -2832,6 +2833,7 @@ def wait_operation(
     assert selected_record is not None
     resolved_run_id = str(selected_record.run.id)
     started = monotonic_clock()
+    query_deadline = deadline_after(timeout)
     terminal_states = {
         ExecutionState.SUCCEEDED,
         ExecutionState.FAILED,
@@ -2840,14 +2842,15 @@ def wait_operation(
     consecutive_query_failures = 0
     last_value: StatusValue | None = None
     while True:
-        status = status_operation(
-            resolved_run_id,
-            store,
-            scheduler=scheduler,
-            transport=transport,
-            task_store=task_store,
-            retry_sleeper=sleeper,
-        )
+        with command_deadline(query_deadline):
+            status = status_operation(
+                resolved_run_id,
+                store,
+                scheduler=scheduler,
+                transport=transport,
+                task_store=task_store,
+                retry_sleeper=sleeper,
+            )
         if not status.ok:
             assert status.error is not None
             if (
@@ -3036,6 +3039,7 @@ def await_runs_operation(
         return OperationResult.success("await", value)
 
     started = monotonic_clock()
+    query_deadline = deadline_after(timeout)
     terminal_states = {
         ExecutionState.SUCCEEDED,
         ExecutionState.FAILED,
@@ -3047,14 +3051,15 @@ def await_runs_operation(
         statuses: list[StatusValue] = []
         retry_snapshot = False
         for run_id in selected:
-            status = status_operation(
-                run_id,
-                store,
-                scheduler=scheduler,
-                transport=transport,
-                task_store=task_store,
-                retry_sleeper=sleeper,
-            )
+            with command_deadline(query_deadline):
+                status = status_operation(
+                    run_id,
+                    store,
+                    scheduler=scheduler,
+                    transport=transport,
+                    task_store=task_store,
+                    retry_sleeper=sleeper,
+                )
             if not status.ok:
                 assert status.error is not None
                 if (

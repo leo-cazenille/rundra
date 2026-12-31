@@ -37,9 +37,9 @@ def _fake_ssh(tmp_path: Path) -> Path:
             import os
             import sys
 
-            if len(sys.argv) != 5 or sys.argv[1:4] != ["-T", "--", "fake-host"]:
+            if sys.argv[1:-1] != ["-oBatchMode=yes", "-oConnectTimeout=10", "-T", "--", "fake-host"]:
                 raise SystemExit(97)
-            os.execv("/bin/sh", ("sh", "-c", sys.argv[4]))
+            os.execv("/bin/sh", ("sh", "-c", sys.argv[-1]))
             """
         ),
     )

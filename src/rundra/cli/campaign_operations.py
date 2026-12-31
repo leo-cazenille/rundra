@@ -49,6 +49,7 @@ from rundra.config.campaigns import (
 from rundra.config.errors import ConfigError
 from rundra.config.launch import discover_project_launch
 from rundra.config.sweeps import load_sweep_config
+from rundra.deadlines import command_deadline, deadline_after
 from rundra.domain.campaigns import (
     CampaignFailurePolicy,
     CampaignId,
@@ -1265,9 +1266,11 @@ def campaign_wait_operation(
             ),
         )
     started = monotonic_clock()
+    query_deadline = deadline_after(timeout)
     failures = 0
     while True:
-        result = campaign_status_operation(campaign_id, data_dir, summary=True)
+        with command_deadline(query_deadline):
+            result = campaign_status_operation(campaign_id, data_dir, summary=True)
         elapsed = max(0.0, float(monotonic_clock() - started))
         if not result.ok:
             assert result.error is not None

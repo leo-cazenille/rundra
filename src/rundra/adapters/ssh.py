@@ -10,6 +10,7 @@ from rundra.adapters._remote_shell import (
     redacted_remote_command_summary,
     serialize_remote_command,
 )
+from rundra.deadlines import command_timeout
 from rundra.domain.models import Command
 from rundra.ports import CapabilityCheck, CommandResult
 from rundra.security import is_safe_ssh_destination
@@ -88,6 +89,8 @@ class SSHTransport:
         ssh_argv = (
             self._executable,
             *(("-F", str(self._config_file)) if self._config_file is not None else ()),
+            "-oBatchMode=yes",
+            "-oConnectTimeout=10",
             "-T",
             "--",
             self._host,
@@ -104,7 +107,14 @@ class SSHTransport:
                 encoding="utf-8",
                 errors="replace",
                 shell=False,
+                timeout=command_timeout(300.0),
             )
+        except subprocess.TimeoutExpired:
+            # TimeoutExpired includes the full command. Do not retain it in a
+            # chained traceback or conflate a timeout with a remote rejection.
+            raise SSHExecutionError(
+                f"SSH command on {self._host!r} timed out; remote outcome unknown"
+            ) from None
         except (OSError, ValueError) as error:
             failure_detail = _safe_failure_detail(error)
         if failure_detail is not None:

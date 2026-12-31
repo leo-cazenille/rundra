@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from time import monotonic, sleep
 from typing import cast
 
+from rundra.deadlines import command_deadline, deadline_after
 from rundra.domain.mappings import ArrayTaskMapping
 from rundra.domain.models import (
     Artifact,
@@ -456,6 +458,15 @@ class SchedulerLifecycleService:
                 task_native_states={task.id: native for task in record.run.tasks},
                 scheduler_metadata={
                     **record.scheduler_metadata,
+                    **(
+                        {
+                            "preparation_termination_signal": observation.metadata[
+                                "termination_signal"
+                            ]
+                        }
+                        if "termination_signal" in observation.metadata
+                        else {}
+                    ),
                     "active_workers": 0,
                     "running_tasks": 0,
                 },
@@ -480,13 +491,15 @@ class SchedulerLifecycleService:
         if type(query_failure_limit) is not int or query_failure_limit < 1:
             raise ValueError("Scheduler query failure limit must be positive")
         deadline = None if timeout is None else self._monotonic() + float(timeout)
+        query_deadline = deadline_after(timeout)
         current = record
         consecutive_query_failures = 0
         self._report_wait(current)
         while current.run.state not in _TERMINAL_STATES:
             previous = _progress_state(current)
             try:
-                current = self.refresh(current)
+                with command_deadline(query_deadline):
+                    current = self.refresh(current)
             except RunStoreError:
                 raise
             except (OrchestrationError, SchedulerQueryFailure) as error:
@@ -2505,6 +2518,7 @@ def _compact_observed_record(
     task_store.update_batch(record.run.id, tuple(updated_states))
     worker_states = tuple(observation.state for observation in scheduler_observations)
     scheduler_metadata = dict(record.scheduler_metadata)
+    _record_signals(scheduler_metadata, scheduler_observations)
     execution_state = _bundle_run_state(
         record.run.state,
         tuple(state.execution_state for state in updated_states),
@@ -2841,6 +2855,19 @@ def _stamp_scheduler_observation(record: RunRecord, observed_at: datetime) -> Ru
     )
 
 
+def _record_signals(
+    metadata: dict[str, NativeValue], observations: Iterable[SchedulerObservation]
+) -> None:
+    """Count signalled jobs, not logical Tasks sharing the same worker."""
+    by_job = {
+        item.reference.native_id: item.metadata["termination_signal"]
+        for item in observations
+        if "termination_signal" in item.metadata
+    }
+    for signal, count in Counter(by_job.values()).items():
+        metadata[f"termination_signal_{signal}_jobs"] = count
+
+
 def _observed_records(
     record: RunRecord,
     task_observations: tuple[tuple[TaskId, SchedulerObservation], ...],
@@ -2888,6 +2915,7 @@ def _observed_records(
         if (node := observation.metadata.get("allocated_nodes")) is not None
     )
     scheduler_metadata = dict(record.scheduler_metadata)
+    _record_signals(scheduler_metadata, observations.values())
     if len(task_observations) == 1:
         observation = task_observations[0][1]
         if observation.native_state != "ACCOUNTING_PENDING":

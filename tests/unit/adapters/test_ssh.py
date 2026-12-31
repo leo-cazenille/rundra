@@ -135,6 +135,8 @@ def test_ssh_transport_runs_exact_openssh_argv_and_returns_typed_result(
                 "/usr/bin/ssh",
                 "-F",
                 "/etc/rundra/ssh_config",
+                "-oBatchMode=yes",
+                "-oConnectTimeout=10",
                 "-T",
                 "--",
                 "cluster-alias",
@@ -151,6 +153,7 @@ def test_ssh_transport_runs_exact_openssh_argv_and_returns_typed_result(
                 "encoding": "utf-8",
                 "errors": "replace",
                 "shell": False,
+                "timeout": 300.0,
             },
         )
     ]
@@ -162,6 +165,16 @@ def test_ssh_transport_runs_exact_openssh_argv_and_returns_typed_result(
     assert "StrictHostKeyChecking" not in rendered_argv
     assert "UserKnownHostsFile" not in rendered_argv
     assert before <= result.started_at <= result.finished_at <= after
+
+
+def test_ssh_timeout_redacts_remote_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    def timeout(argv: tuple[str, ...], **options: object) -> None:
+        raise subprocess.TimeoutExpired(argv, 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(SSHExecutionError, match="timed out") as error:
+        SSHTransport("cluster").run(Command(("private-work",)))
+    assert "private-work" not in str(error.value)
 
 
 def test_ssh_transport_does_not_leak_command_or_environment_on_start_failure(

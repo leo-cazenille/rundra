@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ from rundra.config.placement import (
     automatic_placement_policy,
 )
 from rundra.config.targets import load_targets_config
+from rundra.deadlines import command_deadline, deadline_after
 from rundra.domain.campaigns import CampaignFailurePolicy, valid_campaign_launch_name
 from rundra.domain.models import ResourceRequest
 from rundra.domain.placement import PlacementDecision, PlacementTargetDecision
@@ -333,6 +335,7 @@ def placement_plan_operation(
     decisions: list[PlacementTargetDecision] = []
     task_multiplier: int | None = None
     evidence: dict[str, tuple[ResourceRequest, tuple[SchedulerPartition, ...]]] = {}
+    candidates: list[tuple[str, ResolvedRunInputs, ExecutionPlan]] = []
     for candidate in candidate_names:
         configured = target_config.targets[candidate]
         if not valid_campaign_launch_name(candidate):
@@ -395,18 +398,33 @@ def placement_plan_operation(
                 PlacementTargetDecision(candidate, False, "scheduler is synchronous")
             )
             continue
+        candidates.append((candidate, resolved.value, execution_plan))
+
+    def observe(
+        item: tuple[str, ResolvedRunInputs, ExecutionPlan],
+    ) -> OperationResult[tuple[SchedulerPartition, ...]]:
+        name, _, child_plan = item
+        resources = child_plan.worker_resources or child_plan.units[0].resources
+        try:
+            with command_deadline(deadline_after(45.0)):
+                return (
+                    observer(resolved_targets_file, name)
+                    if observer is not None
+                    else _observe_target(resolved_targets_file, name, resources)
+                )
+        except (OSError, RuntimeError, ValueError):
+            return _failure("PLACEMENT_TARGET_UNREACHABLE", "Target probe failed")
+
+    with ThreadPoolExecutor(
+        max_workers=4, thread_name_prefix="rundra-placement"
+    ) as pool:
+        observations = tuple(pool.map(observe, candidates))
+    for (candidate, child_inputs, execution_plan), observation in zip(
+        candidates, observations, strict=True
+    ):
         allocation = (
             execution_plan.worker_resources or execution_plan.units[0].resources
         )
-        try:
-            observation = (
-                observer(resolved_targets_file, candidate)
-                if observer is not None
-                else _observe_target(resolved_targets_file, candidate, allocation)
-            )
-        except (OSError, RuntimeError, ValueError):
-            decisions.append(PlacementTargetDecision(candidate, False, "unreachable"))
-            continue
         if not observation.ok:
             reason = (
                 observation.error.message
@@ -520,7 +538,7 @@ def placement_plan_operation(
                 "Candidate targets resolved different logical Task spaces",
             )
         evidence[candidate] = allocation, observation.value
-        accepted.append((candidate, usable_capacity, resolved.value))
+        accepted.append((candidate, usable_capacity, child_inputs))
         decisions.append(
             PlacementTargetDecision(
                 candidate,
@@ -534,6 +552,8 @@ def placement_plan_operation(
             )
         )
 
+    position = {name: index for index, name in enumerate(candidate_names)}
+    decisions.sort(key=lambda decision: position[decision.target])
     if not accepted:
         return OperationResult.failure(
             "plan",

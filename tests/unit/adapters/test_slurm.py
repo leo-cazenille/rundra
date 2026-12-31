@@ -1776,6 +1776,24 @@ def test_slurm_query_preserves_pending_reasons_and_fails_launch_holds(
     assert observation.metadata.get("scheduler_held", False) is held
 
 
+def test_slurm_termination_signal_is_not_lost() -> None:
+    transport = ScriptedTransport(
+        deque(
+            (
+                _command_result(Command(("unused",)), 0, ""),
+                _command_result(
+                    Command(("unused",)), 0, "18|FAILED|0:9|Unknown|Unknown|node01|\n"
+                ),
+            )
+        )
+    )
+    result = SlurmScheduler(transport).query((SchedulerReference("18"),))[0]
+    assert result.state is ExecutionState.FAILED
+    assert result.exit_code == 0
+    assert result.metadata["termination_signal"] == 9
+    assert result.metadata["native_exit"] == "0:9"
+
+
 def test_slurm_query_falls_back_to_scontrol_when_accounting_is_disabled() -> None:
     reference = SchedulerReference("18")
     transport = ScriptedTransport(

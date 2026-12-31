@@ -2285,6 +2285,8 @@ def _parse_sacct(
             "source": "sacct",
             **reason_metadata,
         }
+        if terminal and exit_code is not None:
+            _record_exit_signal(metadata, raw_exit)
         if raw_start not in {"", "N/A", "Unknown", "None"}:
             metadata["native_start"] = raw_start
         if raw_end not in {"", "N/A", "Unknown", "None"}:
@@ -2370,6 +2372,8 @@ def _parse_scontrol_row(
         "source": "scontrol",
         **reason_metadata,
     }
+    if terminal and exit_code is not None:
+        _record_exit_signal(metadata, raw_exit)
     if raw_start not in {"N/A", "Unknown", "None"}:
         metadata["native_start"] = raw_start
     if raw_end not in {"N/A", "Unknown", "None"}:
@@ -2519,6 +2523,14 @@ def _pending_reason(raw_reason: str | None) -> str | None:
     if reason in {"", "(null)", "N/A", "None", "Unknown"}:
         return None
     return re.sub(r"\s+", "_", reason)
+
+
+def _record_exit_signal(metadata: dict[str, NativeValue], raw_exit: str) -> None:
+    """Keep the signal from the already validated Slurm status:signal pair."""
+    signal = int(raw_exit.partition(":")[2])
+    if signal:
+        metadata["termination_signal"] = signal
+        metadata["native_exit"] = raw_exit
 
 
 def _parse_exit_code(value: str) -> int | None:
