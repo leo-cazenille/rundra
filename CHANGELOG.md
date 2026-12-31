@@ -4,6 +4,8 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-31
+
 ### Submission and recovery
 
 - Slurm, OpenPBS and HTCondor now distinguish a lost submission reply from a
@@ -32,6 +34,10 @@ All notable user-visible changes are recorded here.
   Slurm diagnostics report nonzero termination signals.
 
 ### Agent action required
+
+After upgrading, check `rundr version`, review `rundr agent-guide --topic upgrade`,
+refresh the managed instructions with `rundr agent-guide --write AGENTS.md`,
+and run `rundr doctor --agent codex --json` before submitting work.
 
 After an interrupted submission, keep the original Run or campaign ID and
 `--data-dir`. Use `rundr resume` with that ID instead of submitting again.
