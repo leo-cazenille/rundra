@@ -4,6 +4,41 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Submission and recovery
+
+- Slurm, OpenPBS and HTCondor now distinguish a lost submission reply from a
+  scheduler rejection. If acceptance is uncertain, Rundra preserves the Run ID
+  rather than risking a duplicate job.
+- Resuming or resolving a compact Run reopens its saved Task database. An
+  interrupted recovery can continue without losing a recorded acceptance.
+- Campaign recovery distinguishes a reserved child that was never dispatched
+  from an attempt with an unknown outcome. If preparation was submitted but
+  scientific work was not, Rundra reports the preparation job ID so the
+  operator can cancel it.
+
+### Staging, retrieval and diagnostics
+
+- `rundr plan` now accepts `--data-dir`. Use the same directory for planning
+  and submission so both exclude an in-project Run store from the source
+  snapshot. Preparation and staging use the same exclusion.
+- Rundra checks image identity and verifies copied image bytes before
+  publishing a cache receipt. Older receipts can trigger a fresh measurement;
+  no manual cache migration is needed.
+- Result ingestion checks shard coverage for each transaction. Partial
+  campaign exports distinguish work that was never submitted from missing
+  records for submitted children.
+- SSH polling has bounded waits. Automatic placement probes independent
+  targets concurrently without using response order to decide placement.
+  Slurm diagnostics report nonzero termination signals.
+
+### Agent action required
+
+After an interrupted submission, keep the original Run or campaign ID and
+`--data-dir`. Use `rundr resume` with that ID instead of submitting again.
+If acceptance remains unknown, confirm whether a scheduler job exists before
+attempting manual resolution. See [Run recovery](docs/run-reliability.md)
+and [campaign recovery](docs/campaign-recovery.md).
+
 ## [0.1.10] - 2026-12-29
 
 ### Campaigns and worker recovery
