@@ -958,7 +958,7 @@ def campaign_resume_operation(
                         ).exists() and sidecar.has_submission_evidence(child.run_id):
                             raise RunStoreError(
                                 "Reserved child already has scheduler identities"
-                            )
+                            ) from None
                         record = _update_campaign_launch(
                             store, record, index, CampaignSubmissionState.PENDING
                         )

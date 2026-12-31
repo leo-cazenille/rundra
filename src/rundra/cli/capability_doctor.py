@@ -58,8 +58,8 @@ from rundra.ports import (
     SchedulerUnit,
 )
 from rundra.results import OperationError, OperationResult
-from rundra.sync import SyncExclusionError, source_excludes
 from rundra.scheduler_registry import scheduler_for_target
+from rundra.sync import SyncExclusionError, source_excludes
 
 _TERMINAL = frozenset(
     {ExecutionState.SUCCEEDED, ExecutionState.FAILED, ExecutionState.CANCELLED}

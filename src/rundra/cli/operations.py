@@ -175,8 +175,8 @@ from rundra.sync import (
     SourceSnapshotPreview,
     SourceSnapshotPreviewError,
     SyncExclusionError,
-    source_excludes,
     preview_source_snapshot,
+    source_excludes,
 )
 
 _STATUS_JOURNAL_READ_RETRIES = 1
