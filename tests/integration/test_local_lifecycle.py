@@ -783,6 +783,8 @@ def test_operator_can_resolve_an_uncertain_submission_as_not_submitted(
         )
     assert mismatch.value.code == "SUBMISSION_CONFIRMATION_MISMATCH"
 
+    # Simulate a process crash after committing the receipt but before the Run.
+    receipts.resolve_not_submitted(receipts.load(_RUN_ID), updated_at=service._clock())
     resolved = service.resolve_submission(_RUN_ID, confirmation=_RUN_ID)
 
     assert resolved.run.state is ExecutionState.FAILED

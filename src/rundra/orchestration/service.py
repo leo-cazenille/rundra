@@ -956,6 +956,11 @@ class OrchestrationService:
                     message=str(error),
                     run_id=run_id,
                 ) from error
+            if receipt.outcome is SubmissionReceiptOutcome.OPERATOR_RESOLVED:
+                self._require_no_submission(record, receipt.format_version)
+                return self._finish_operator_resolution(
+                    record
+                ), "resolved_not_submitted"
             if receipt.outcome is SubmissionReceiptOutcome.REJECTED:
                 if record.run.state is ExecutionState.STAGING:
                     self._fail_before_completion(record, "SCHEDULER_SUBMISSION_FAILED")
@@ -1083,6 +1088,44 @@ class OrchestrationService:
             self.store.update(updated, expected=record)
             return updated, "resumed"
 
+    def _require_no_submission(self, record: RunRecord, receipt_version: int) -> None:
+        run_id = record.run.id
+        sidecar = self._task_store
+        if receipt_version == 3 and sidecar is None:
+            raise OrchestrationError(
+                code="SUBMISSION_RECOVERY_UNAVAILABLE",
+                message=f"Run {run_id} requires its compact Task state store",
+                run_id=run_id,
+            )
+        if (
+            record.scheduler_job_ids
+            or record.task_scheduler_ids
+            or (
+                sidecar is not None
+                and (receipt_version == 3 or sidecar.path(run_id).exists())
+                and sidecar.has_submission_evidence(run_id)
+            )
+        ):
+            raise OrchestrationError(
+                code="SUBMISSION_IDENTITIES_PRESENT",
+                message=f"Run {run_id} has durable scheduler identities; use rundr resume {run_id}",
+                run_id=run_id,
+            )
+
+    def _finish_operator_resolution(self, record: RunRecord) -> RunRecord:
+        run_id = record.run.id
+        if record.run.state is ExecutionState.STAGING:
+            self._fail_before_completion(record, "SUBMISSION_CONFIRMED_NOT_SUBMITTED")
+            return self.store.load(run_id)
+        if (
+            record.run.state is ExecutionState.FAILED
+            and record.native_state == "SUBMISSION_CONFIRMED_NOT_SUBMITTED"
+        ):
+            return record
+        raise RunStoreError(
+            f"Run {run_id} operator resolution does not match its state"
+        )
+
     def resolve_submission(
         self,
         run_id: RunId,
@@ -1117,15 +1160,9 @@ class OrchestrationService:
                 )
             try:
                 receipt = self._submission_receipts.load(run_id)
+                self._require_no_submission(record, receipt.format_version)
                 if receipt.outcome is SubmissionReceiptOutcome.OPERATOR_RESOLVED:
-                    if (
-                        record.run.state is ExecutionState.FAILED
-                        and record.native_state == "SUBMISSION_CONFIRMED_NOT_SUBMITTED"
-                    ):
-                        return record
-                    raise RunStoreError(
-                        f"Run {run_id} operator resolution does not match its state"
-                    )
+                    return self._finish_operator_resolution(record)
                 if record.run.state is not ExecutionState.STAGING:
                     raise RunStoreError(
                         f"Run {run_id} is {record.run.state.value}, not an uncertain "
@@ -1141,8 +1178,7 @@ class OrchestrationService:
                     message=str(error),
                     run_id=run_id,
                 ) from error
-            self._fail_before_completion(record, "SUBMISSION_CONFIRMED_NOT_SUBMITTED")
-            return self.store.load(run_id)
+            return self._finish_operator_resolution(record)
 
     def _execute_one(
         self, request: RunExecutionRequest, *, wait: bool

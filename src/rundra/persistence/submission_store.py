@@ -208,6 +208,11 @@ class SubmissionReceiptStore:
             raise TypeError("SubmissionReceiptStore root must be a Path")
         self._root = root / "submission-receipts"
 
+    @property
+    def data_dir(self) -> Path:
+        """Run records and compact sidecars live alongside the receipt directory."""
+        return self._root.parent
+
     def begin(
         self,
         run_id: RunId,

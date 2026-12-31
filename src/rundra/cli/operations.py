@@ -316,7 +316,12 @@ class SubmissionRecoveryValue:
     def __post_init__(self) -> None:
         if type(self.record) is not RunRecord:
             raise TypeError("Submission recovery requires a RunRecord")
-        if self.action not in {"resumed", "found", "resolved_not_submitted"}:
+        if self.action not in {
+            "resumed",
+            "found",
+            "rejected",
+            "resolved_not_submitted",
+        }:
             raise ValueError("Submission recovery action is unsupported")
 
 
@@ -2507,6 +2512,7 @@ def resume_operation(
             transport=transport,
             framework_version=version("rundra"),
             submission_receipts=receipts,
+            task_store=SqliteTaskStore(receipts.data_dir),
         )
         recovered, action = service.recover_submission(record.run.id)
         return OperationResult.success(
@@ -2570,6 +2576,7 @@ def resolve_submission_operation(
             transport=transport,
             framework_version=version("rundra"),
             submission_receipts=receipts,
+            task_store=SqliteTaskStore(receipts.data_dir),
         )
         resolved = service.resolve_submission(
             record.run.id,

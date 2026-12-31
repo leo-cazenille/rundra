@@ -323,6 +323,22 @@ class SqliteTaskStore:
                 f"Could not initialize compact submission for Run {run_id}: {error}"
             ) from error
 
+    def has_submission_evidence(self, run_id: RunId) -> bool:
+        """Check both root and worker identities, failing closed on unreadable state."""
+        try:
+            with self._open_existing(run_id) as connection:
+                return (
+                    connection.execute(
+                        "SELECT 1 FROM submission_job UNION ALL "
+                        "SELECT 1 FROM task_state WHERE scheduler_id IS NOT NULL LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+        except sqlite3.Error as error:
+            raise RunStoreError(
+                f"Cannot rule out durable scheduler identities for Run {run_id}"
+            ) from error
+
     def submission_job_ids(self, run_id: RunId) -> tuple[str, ...]:
         """Return compact root scheduler identities in submission order."""
 

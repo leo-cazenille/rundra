@@ -10,7 +10,12 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from rundra.adapters import SlurmScheduler
-from rundra.cli.operations import CancelValue, cancel_operation
+from rundra.cli.operations import (
+    CancelValue,
+    cancel_operation,
+    resolve_submission_operation,
+    resume_operation,
+)
 from rundra.domain.models import (
     BackendConfig,
     Command,
@@ -891,7 +896,13 @@ def test_compact_submission_resume_finishes_interrupted_record_compaction(
         service.submit_one(request)
 
     store.compact = original_compact  # type: ignore[method-assign]
-    recovered, action = service.recover_submission(_RUN_ID)
+    result = resume_operation(
+        str(_RUN_ID),
+        JsonRunStore(tmp_path / "records"),
+        SubmissionReceiptStore(tmp_path / "records"),
+    )
+    assert result.ok and result.value is not None, result.error
+    recovered, action = result.value.record, result.value.action
 
     assert action == "resumed"
     assert recovered.format_version == 6
@@ -937,7 +948,22 @@ def test_compact_submission_resume_promotes_durable_sidecar_receipt(
         service.submit_one(request)
 
     receipts.complete_compact = original_complete  # type: ignore[method-assign]
-    recovered, action = service.recover_submission(_RUN_ID)
+    denied = resolve_submission_operation(
+        str(_RUN_ID),
+        JsonRunStore(tmp_path / "records"),
+        receipts,
+        not_submitted=True,
+        confirmation=str(_RUN_ID),
+    )
+    assert denied.error is not None
+    assert denied.error.code == "SUBMISSION_IDENTITIES_PRESENT"
+    result = resume_operation(
+        str(_RUN_ID),
+        JsonRunStore(tmp_path / "records"),
+        SubmissionReceiptStore(tmp_path / "records"),
+    )
+    assert result.ok and result.value is not None, result.error
+    recovered, action = result.value.record, result.value.action
 
     assert action == "resumed"
     assert recovered.format_version == 6
