@@ -4285,7 +4285,11 @@ missing current journal or change Task outcomes.
 Worker-pool journal discovery treats no matching files as an empty event set,
 which is expected while scheduler workers wait on a preparation dependency.
 Canonical event journals and PID-suffixed temporary summaries may be visible
-at the same time. Reconciliation merges identical Task facts idempotently and
+at the same time. PID-suffixed scratch indexes for attempt-specific compact
+lanes are not journals: their outcomes can precede a durable FINISH. Polling
+ignores these indexes and waits for a complete newline-delimited event on a
+live lane. Published legacy two-column journals remain readable, including
+without a final newline. Reconciliation merges identical Task facts idempotently and
 rejects only malformed identities or contradictory outcomes for the same Task
 attempt. For compact retries, a higher attempt supersedes lower attempts.
 For both materialized and compact worker pools, a durable Task finish retains

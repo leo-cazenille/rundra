@@ -10,8 +10,12 @@ from rundra.domain.models import Command
 from rundra.ports import Transport
 
 _NAME = re.compile(
-    r"[A-Za-z0-9_-]+(?:\.lane-[A-Za-z0-9_-]+)?"
+    r"(?:[A-Za-z0-9_-]+|[0-9]+\[[0-9]+\](?:\.[A-Za-z0-9._-]+)?(?:_[0-9]+)?)"
+    r"(?:\.lane-[A-Za-z0-9_-]+)?"
     r"(?:\.attempt-[0-9]+)?\.tsv(?:\.[A-Za-z0-9_-]+)?\Z"
+)
+_LIVE_LANE = re.compile(
+    r"\.lane-[A-Za-z0-9_-]+(?:\.attempt-[0-9]+)?\.tsv(?:\.[A-Za-z0-9_-]+)?\Z"
 )
 _MAX_CACHE_BYTES = 64 * 1024**2
 
@@ -28,16 +32,29 @@ for native do
     emit "$path"
     published="$published$attempt "
   done
-  for path in "$root/$native".lane-*.tsv "$root/$native".lane-*.tsv.*; do
+  # OpenPBS passes PBS_JOBID as the renderer's job ID and then appends
+  # PBS_ARRAY_INDEX. The published journal uses just PBS_JOBID.
+  lane="$root/$native"
+  case "$native" in
+    *'['*']'*)
+      index=${native#*'['}
+      index=${index%%']'*}
+      case "$index" in ''|*[!0-9]*) ;; *) lane="${lane}_$index" ;; esac
+      ;;
+  esac
+  for path in "$lane".lane-*.tsv "$lane".lane-*.tsv.*; do
     [ -f "$path" ] || continue
     case "${path##*/}" in
+      # This attempt's PID-suffixed file is a shard index. A row is
+      # written there before the authoritative FINISH is appended.
+      *.lane-*.attempt-*.tsv.*) continue ;;
       *.lane-*.attempt-*.tsv*)
         attempt=${path##*.attempt-}
         attempt=${attempt%%.*}
         case "$published" in *" $attempt "*) continue ;; esac
         ;;
     esac
-    emit "$path"
+    emit "$path" live
   done
 done
 """
@@ -162,6 +179,11 @@ def read_journal_delta(
 
 def _valid_name(name: str) -> bool:
     return _NAME.fullmatch(name) is not None
+
+
+def is_live_lane_journal(name: str) -> bool:
+    """Whether an unterminated tail might be an in-flight lane append."""
+    return _LIVE_LANE.search(name) is not None
 
 
 _BLOCK_BYTES = 2 * 1024**2

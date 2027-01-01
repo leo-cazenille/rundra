@@ -10,7 +10,7 @@ from rundra.domain.models import RunId, TaskId
 from rundra.domain.scaling import SeedRange, TaskSpace
 from rundra.domain.states import ExecutionState, RetrievalState
 from rundra.orchestration import journal_delta
-from rundra.orchestration.service import _journal_facts
+from rundra.orchestration.service import _full_compact_journal_text, _journal_facts
 from rundra.persistence import SqliteTaskStore
 from rundra.persistence.errors import RunStoreConflictError
 
@@ -135,3 +135,94 @@ def test_replaced_lane_forces_consistent_multi_file_replay(tmp_path: Path) -> No
     )
     assert result is not None and result[1]
     assert spool.getvalue() == b"ccc\n"
+
+
+@pytest.mark.parametrize("worker", ["19_0", "19[0].pbs.example.org"])
+@pytest.mark.parametrize("mode", ["inline", "ranges", "full"])
+def test_polls_during_shard_index_and_event_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: str, mode: str
+) -> None:
+    store = SqliteTaskStore(tmp_path)
+    store.create(RUN, TaskSpace(1, SeedRange(0, 1)))
+    store.initialize_compact_submission(RUN, (worker,), scheduler_job_ids=("19",))
+    lane_prefix = f"{worker}_0" if "[" in worker else worker
+    lane = tmp_path / f"{lane_prefix}.lane-0.attempt-0.tsv"
+    other_lane = tmp_path / f"{lane_prefix}.lane-1.attempt-0.tsv"
+    scratch_index = lane.with_suffix(".tsv.1234")
+    start = b"RUNDRA_TASK_EVENTS\t2\nSTART\ttask_000000\t0\t10\tnode1\n"
+    finish = b"FINISH\ttask_000000\t0\t9\t20\tnode1\n"
+    other_finish = b"FINISH\ttask_000001\t0\t0\t20\tnode1\n"
+    lane.write_bytes(start)
+    other_lane.write_bytes(other_finish)
+    scratch_index.write_bytes(b"task_000000\t9\n")
+    transport = LocalTransport()
+    if mode == "ranges":
+        monkeypatch.setattr(journal_delta, "_BLOCK_BYTES", 16)
+
+    def resolve(current, reference, started, code):
+        assert reference == worker
+        if code is not None:
+            return (
+                ExecutionState.FAILED if code else ExecutionState.SUCCEEDED,
+                "DONE",
+                code,
+            )
+        return (
+            ExecutionState.RUNNING if started else ExecutionState.QUEUED,
+            "ACTIVE",
+            None,
+        )
+
+    def poll():
+        api = SqliteTaskStore(tmp_path).polling(RUN)
+        snapshot = api.snapshot()
+        spool = BytesIO()
+        if mode == "full":
+            spool.write(
+                _full_compact_journal_text(transport, str(tmp_path), (worker,)).encode()
+            )
+            cursors, reset = {}, True
+            sizes = (spool.tell(),)
+        else:
+            delta = journal_delta.read_poll_delta(
+                transport, str(tmp_path), (worker,), snapshot.cursors, spool
+            )
+            assert delta is not None
+            cursors, reset = delta
+            assert scratch_index.name not in cursors
+            sizes = tuple(
+                size - (0 if reset else snapshot.cursors.get(name, (0, ""))[0])
+                for name, (size, _) in cursors.items()
+            )
+        spool.seek(0)
+        return api.apply(
+            snapshot,
+            {worker: ("RUNNING", "RUNNING")},
+            _journal_facts(
+                spool,
+                sizes,
+                2,
+                partial_lanes=frozenset(
+                    index
+                    for index, (name, (_, digest)) in enumerate(cursors.items())
+                    if not digest and journal_delta.is_live_lane_journal(name)
+                ),
+            ),
+            resolve,
+            cursors,
+            spool,
+            reset=reset,
+        )
+
+    # A two-column scratch row cannot complete task 0 before its FINISH.
+    assert poll().completed == 1
+    lane.write_bytes(start + finish[:-2])
+    assert poll().completed == 1
+    assert [state.exit_code for state in store.all_states(RUN)] == [None, 0]
+    lane.write_bytes(start + finish)
+    assert poll().completed == 2
+    aggregate = "19_0.attempt-0.tsv" if "[" not in worker else f"{worker}.tsv"
+    (tmp_path / aggregate).write_bytes(start + finish + other_finish)
+    scratch_index.unlink()
+    assert poll().completed == 2
+    assert [state.exit_code for state in store.all_states(RUN)] == [9, 0]

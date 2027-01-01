@@ -45,6 +45,7 @@ from rundra.orchestration.hardware import record_task_hardware_command
 from rundra.orchestration.journal_delta import (
     COMPACT_JOURNAL_SELECTION,
     JournalUnavailable,
+    is_live_lane_journal,
     read_poll_delta,
 )
 from rundra.orchestration.models import (
@@ -2582,6 +2583,11 @@ def _compact_observed_record(
             if delta is not None
             else (spool.tell(),)
         )
+        partial_lanes = frozenset(
+            index
+            for index, (name, (_, digest)) in enumerate(cursors.items())
+            if not digest and is_live_lane_journal(name)
+        )
         spool.seek(0)
         sample = polls.apply(
             snapshot,
@@ -2589,7 +2595,7 @@ def _compact_observed_record(
                 key: (value.state.value, value.native_state)
                 for key, value in by_native.items()
             },
-            _journal_facts(spool, sizes, task_count),
+            _journal_facts(spool, sizes, task_count, partial_lanes=partial_lanes),
             resolve,
             cursors,
             spool,
@@ -2670,9 +2676,18 @@ def _full_compact_journal_text(
                 "/bin/sh",
                 "-c",
                 (
-                    "set -eu\n"
-                    "root=$1; shift\n"
-                    'emit() { cat -- "$1" || [ ! -e "$1" ]; }\n'
+                    """\
+set -eu
+root=$1; shift
+read_journal() {
+  line=''
+  while IFS= read -r line; do printf '%s\\n' "$line"; done
+  # A published legacy journal can end without a newline. Live lanes
+  # must finish appending the line before it becomes evidence.
+  if [ "$#" -eq 1 ] && [ -n "$line" ]; then printf '%s\\n' "$line"; fi
+}
+emit() { read_journal "$@" < "$1" || [ ! -e "$1" ]; }
+"""
                     + COMPACT_JOURNAL_SELECTION
                 ),
                 "rundra-compact-bundle-status",
@@ -2691,15 +2706,21 @@ def _full_compact_journal_text(
 
 
 def _journal_facts(
-    data: BinaryIO, sizes: tuple[int, ...], total: int
+    data: BinaryIO,
+    sizes: tuple[int, ...],
+    total: int,
+    *,
+    partial_lanes: frozenset[int] = frozenset(),
 ) -> Iterator[Fact]:
     """Parse each lane separately, including legacy files without a final newline."""
-    for remaining in sizes:
+    for index, remaining in enumerate(sizes):
         while remaining:
             line = data.readline(min(remaining, 65537))
             if not line or len(line) > 65536:
                 raise ValueError("Invalid compact journal record length")
             remaining -= len(line)
+            if not remaining and index in partial_lanes and not line.endswith(b"\n"):
+                continue
             fields = line.decode("utf-8").rstrip("\r\n").split("\t")
             if fields in (["RUNDRA_TASK_EVENTS", "1"], ["RUNDRA_TASK_EVENTS", "2"]):
                 continue

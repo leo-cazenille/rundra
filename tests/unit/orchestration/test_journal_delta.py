@@ -24,6 +24,17 @@ class MeasuredTransport(LocalTransport):
         return result
 
 
+def test_full_read_separates_legacy_terminal_journals_without_newlines(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "19_0.tsv").write_bytes(b"task_000000\t0")
+    (tmp_path / "19_1.tsv").write_bytes(b"task_000001\t9\n")
+    assert (
+        _full_compact_journal_text(LocalTransport(), str(tmp_path), ("19_0", "19_1"))
+        == "task_000000\t0\ntask_000001\t9\n"
+    )
+
+
 def test_append_poll_reuses_persisted_journal_and_reconciles_replacement(
     tmp_path: Path,
 ) -> None:
