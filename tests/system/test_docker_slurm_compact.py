@@ -16,7 +16,7 @@ import yaml
 
 from rundra.cli.operations import _record_ssh_transport, _record_workspace
 from rundra.domain.models import Command, RunId
-from rundra.persistence import JsonRunStore, SqliteTaskStore
+from rundra.persistence import JsonRunStore, SqliteTaskStore, SubmissionReceiptStore
 
 pytestmark = pytest.mark.docker_slurm
 
@@ -418,3 +418,75 @@ def test_ssh_compact_polls_use_deltas_across_processes_and_read_aggregate(
     name, aggregate = next(iter(cached.items()))
     assert ".lane-" not in name and name.endswith(".attempt-0.tsv")
     assert aggregate.count(b"FINISH\t") == 2
+
+
+def test_ssh_compact_restart_after_durable_acceptance(compact_slurm: _Harness) -> None:
+    """Kill only the local client, between receipt publication and Run update."""
+    harness = compact_slurm
+    config = harness.root / "inputs.yaml"
+    config.write_text("variant: control\n", encoding="utf-8")
+    interrupt = """\
+import os
+from rundra.persistence import SubmissionReceiptStore
+
+complete = SubmissionReceiptStore.complete_compact
+def stop(self, *args, **kwargs):
+    complete(self, *args, **kwargs)
+    os._exit(86)
+SubmissionReceiptStore.complete_compact = stop
+"""
+    result = subprocess.run(
+        (
+            sys.executable,
+            "-c",
+            interrupt + _CLI_DRIVER,
+            str(harness.trace),
+            "delta",
+            "submit",
+            str(harness.experiment),
+            "--target",
+            harness.target,
+            "--targets-file",
+            str(harness.targets),
+            "--source-root",
+            str(harness.source),
+            "--config",
+            str(config),
+            "--destination",
+            str(harness.root / "retrieved"),
+            "--seeds",
+            "0:1",
+            "--data-dir",
+            str(harness.records),
+            "--json",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=160,
+        check=False,
+    )
+    assert result.returncode == 86, result.stderr or result.stdout
+    store = JsonRunStore(harness.records)
+    (interrupted,) = store.list()
+    assert not interrupted.scheduler_job_ids
+    run_id = interrupted.run.id
+    receipt = SubmissionReceiptStore(harness.records).load(run_id)
+    assert receipt.completed and len(receipt.scheduler_job_ids) == 1
+    for _ in range(2):
+        harness.cli("resume", str(run_id))
+        recovered = store.load(run_id)
+        assert (
+            recovered.is_compact
+            and recovered.scheduler_job_ids == receipt.scheduler_job_ids
+        )
+    assert harness.await_run(str(run_id))["state"] == "SUCCEEDED"
+    fetched = harness.cli("fetch", str(run_id), "--mode", "copy", "--extract")["fetch"]
+    assert fetched["retrieval_state"] == "SUCCEEDED"
+    results = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (harness.root / "retrieved").rglob("result.json")
+    ]
+    assert sorted((row["seed"], row["variant"]) for row in results) == [
+        (0, "control"),
+        (1, "control"),
+    ]
