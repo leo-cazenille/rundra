@@ -476,6 +476,18 @@ class SubmissionReceiptStore:
                 f"Invalid scheduler submission receipt for Run {run_id}: {error}"
             ) from error
 
+    def has_intent(self, run_id: RunId) -> bool:
+        """Only a genuinely absent receipt proves that no intent was recorded."""
+        try:
+            self.path(run_id).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise RunStoreError(
+                f"Cannot check submission evidence for Run {run_id}"
+            ) from error
+        return True
+
     def preparation(self) -> SubmissionReceiptStore:
         """Keep builder and scientific receipts independent for the same Run ID."""
         return SubmissionReceiptStore(self.data_dir / "preparation")
@@ -494,8 +506,8 @@ class SubmissionReceiptStore:
         return (
             marker.is_file()
             and not marker.is_symlink()
-            and not self.path(run_id).exists()
-            and not self.preparation().path(run_id).exists()
+            and not self.has_intent(run_id)
+            and not self.preparation().has_intent(run_id)
         )
 
     def release_child(self, run_id: RunId) -> None:

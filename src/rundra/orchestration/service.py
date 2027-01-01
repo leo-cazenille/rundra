@@ -638,15 +638,16 @@ class SchedulerLifecycleService:
         _require_record(record)
         if record.run.state in _TERMINAL_STATES:
             return record
-        record = self._cancel_preparation(record)
         if not record.scheduler_job_ids:
-            updated = replace(
-                _with_execution_state(record, ExecutionState.CANCELLED),
-                completed_at=self._clock(),
-                native_state="PREPARATION_ONLY_CANCELLED",
-            )
-            self._store.update(updated, expected=record)
-            return updated
+            # Submission holds the same lock through receipt and Run publication.
+            # Missing IDs can mean a lost acknowledgement, not an idle Run.
+            with self._store.operation_lock(record.run.id):
+                record = self._store.load(record.run.id)
+                if record.run.state in _TERMINAL_STATES:
+                    return record
+                if not record.scheduler_job_ids:
+                    return self._cancel_builder_only(record)
+        record = self._cancel_preparation(record)
         if len(record.run.tasks) == 1:
             return self._cancel_single(
                 record, timeout=timeout, poll_interval=poll_interval
@@ -700,6 +701,52 @@ class SchedulerLifecycleService:
             self._store.update(updated, expected=record)
             return updated
         return self.wait(record, timeout=timeout, poll_interval=poll_interval)
+
+    def _has_compact_submission(self, root: Path, run_id: RunId) -> bool:
+        tasks = self._task_store or SqliteTaskStore(root)
+        return tasks.path(run_id).exists() and tasks.has_submission_evidence(run_id)
+
+    def _cancel_builder_only(self, record: RunRecord) -> RunRecord:
+        run_id = record.run.id
+        root = getattr(self._store, "data_dir", None)
+        builder = record.preparation
+        if (
+            builder is None
+            or not builder.builder_scheduler_id
+            or record.task_scheduler_ids
+            or not isinstance(root, Path)
+            or SubmissionReceiptStore(root).has_intent(run_id)
+            or self._has_compact_submission(root, run_id)
+        ):
+            raise OrchestrationError(
+                code="SUBMISSION_OUTCOME_UNKNOWN",
+                message=(
+                    f"Run {run_id} has no confirmed scientific job ID. "
+                    f"Use 'rundr resume {run_id}' before cancelling. "
+                    "No job was cancelled; do not resubmit."
+                ),
+                run_id=run_id,
+            )
+        record = self._cancel_preparation(record)
+        if record.run.state in _TERMINAL_STATES:
+            return record
+        if record.preparation is None or record.preparation.builder_status not in {
+            "SUCCEEDED",
+            "FAILED",
+            "CANCELLED",
+        }:
+            raise OrchestrationError(
+                code="SCHEDULER_CANCEL_FAILED",
+                message=f"Run {run_id} preparation cancellation is not confirmed; check its status.",
+                run_id=run_id,
+            )
+        updated = replace(
+            _with_execution_state(record, ExecutionState.CANCELLED),
+            completed_at=self._clock(),
+            native_state="PREPARATION_ONLY_CANCELLED",
+        )
+        self._store.update(updated, expected=record)
+        return updated
 
     def _cancel_preparation(self, record: RunRecord) -> RunRecord:
         preparation = record.preparation
@@ -1014,9 +1061,8 @@ class OrchestrationService:
             if record.scheduler_job_ids:
                 return record, "found"
             builders = self._submission_receipts.preparation()
-            if (
-                not self._submission_receipts.path(run_id).exists()
-                and builders.path(run_id).exists()
+            if not self._submission_receipts.has_intent(run_id) and builders.has_intent(
+                run_id
             ):
                 return self._recover_builder(record, builders)
             try:
@@ -1231,10 +1277,9 @@ class OrchestrationService:
                 )
             try:
                 selected = self._submission_receipts
-                if (
-                    not selected.path(run_id).exists()
-                    and selected.preparation().path(run_id).exists()
-                ):
+                if not selected.has_intent(
+                    run_id
+                ) and selected.preparation().has_intent(run_id):
                     if record.preparation and record.preparation.builder_scheduler_id:
                         raise RunStoreError(
                             f"Run {run_id} already has a preparation job"
@@ -1551,7 +1596,7 @@ class OrchestrationService:
             for limit in (request.max_concurrent_jobs, request.max_workers)
             if limit is not None
         )
-        planned_bundled = (
+        planned_bundled = request.compact_plan is not None or (
             request.plan.strategy
             in {
                 SLURM_ARRAY,
