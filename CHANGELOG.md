@@ -4,6 +4,43 @@ All notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.1.12] - 2027-01-01
+
+### Large runs and retrieval
+
+- Compact worker monitoring verifies journal prefixes and processes only new
+  events when possible. Journal cursors, Task states, and counts are committed
+  together. Transports without delta support retain full reads.
+- Default wait intervals back off when a Run is idle or a query fails
+  transiently. Explicit poll intervals still control normal polling. Campaign
+  and multi-Run observations use bounded concurrency and retain launch order.
+- Interrupted rsync shard downloads can reuse partial bytes. Selective
+  retrieval uses known shard mappings when coverage is complete, while
+  continuing to verify checksums and Task coverage before extraction.
+  Shard verification and export use disk-backed indexes to limit memory use.
+
+### Recovery and reliability
+
+- Cancellation with no confirmed scientific job ID preserves submission
+  uncertainty. Compact Run recovery retains the paths needed to monitor
+  previously accepted workers and retrieve their results.
+- Slurm monitoring ignores unpublished shard indexes and incomplete live
+  journal lines. OpenPBS monitoring recognizes array job IDs and reads live
+  worker journals before the final aggregate is published.
+- Added fault-injection tests for client and worker interruption, storage
+  errors, and competing observers, plus a scheduled seeded stress workflow
+  and a Docker Slurm test for recovery after durable scheduler acceptance.
+
+### Agent action required
+
+After upgrading, check `rundr version`, review `rundr agent-guide --topic upgrade`,
+refresh managed instructions with `rundr agent-guide --write AGENTS.md`, and run
+`rundr doctor --agent codex --json` before submitting work.
+
+No Run store migration is required. Keep the original Run or campaign ID and
+`--data-dir` after an interruption. See [large-run monitoring and retrieval](docs/large-runs.md)
+and [recovery after a lost client](docs/fault-recovery.md).
+
 ## [0.1.11] - 2026-12-31
 
 ### Submission and recovery
